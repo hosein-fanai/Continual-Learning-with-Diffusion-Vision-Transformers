@@ -30,7 +30,7 @@ best_score = -float("inf")
 i = 1
 
 
-def init() -> None:
+def init(gpu_mem_limit: int | None = None) -> None:
     """Set notebook import paths and load TensorFlow for an existing checkout.
 
     Resolve the checkout from this module, change the working directory to its
@@ -58,15 +58,17 @@ def init() -> None:
     import tensorflow as tf
 
 
-    # # Enable incremental allocation only when a GPU is available.
-    # if gpus:=tf.config.list_physical_devices("GPU"):
-    #     try:
-    #         tf.config.set_logical_device_configuration(gpus[0], [
-    #             tf.config.LogicalDeviceConfiguration(memory_limit=6144)
-    #         ])
-    #     except RuntimeError as e:
-    #         print(e)
-    #         print("Could not limit gpu memory.")
+    if gpu_mem_limit is not None:
+        # Enable incremental allocation only when a GPU is available.
+        if gpus:=tf.config.list_physical_devices("GPU"):
+            try:
+                tf.config.set_logical_device_configuration(
+                    gpus[0], 
+                    [tf.config.LogicalDeviceConfiguration(memory_limit=gpu_mem_limit)]
+                )
+            except RuntimeError as e:
+                print(e)
+                print("Could not limit gpu memory.")
 
 
 def extract_features(
