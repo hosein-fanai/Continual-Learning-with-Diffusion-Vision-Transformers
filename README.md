@@ -56,17 +56,22 @@ The first cell downloads the repository if needed and prepares TensorFlow 2.20.0
 and Keras 3.11.2 before importing the project. An existing checkout is reused.
 Maintained notebook launch links load their corresponding files from GitHub.
 
-All notebooks use a small loader for the shared [files/notebooks/init.py](files/notebooks/init.py).
-It reuses local source or downloads missing source using the canonical GitHub name,
+Maintained notebooks use a small loader for the shared
+[files/notebooks/init.py](files/notebooks/init.py), which owns checkout discovery,
+import paths and runtime preparation. Its `notebook_setup_source()` function
+provides the canonical first-cell text for notebook generators. Existing first
+cells still load this initializer and call `prepare_notebook()` with their
+selected runtime settings. It reuses local source or downloads missing source
+using the canonical GitHub name,
 `Continual-Learning-with-Diffusion-Vision-Transformers`. See the
-[initializer guide](files/notebooks/INITIALIZATION.md) for details.
+[initializer guide](files/notebooks/README.md#shared-notebook-initialization) for details.
 
 Kaggle is also detected automatically: import a notebook, enable Internet and
 select a GPU, then Run all. Missing source is downloaded under `/kaggle/working`.
 Binder has a CPU build configuration for small checks. For other compatible
 hosted Jupyter services, set `RUNTIME = "hosted"` and select `CUDA` in the first cell.
 
-See the [initializer guide](files/notebooks/INITIALIZATION.md) for
+See the [initializer guide](files/notebooks/README.md#shared-notebook-initialization) for
 provider setup and the [notebook guide](files/notebooks/README.md) for examples.
 
 ### Local environment
@@ -1049,9 +1054,7 @@ consistent with the actual source rather than inventing a second API.
 | [diffusion/models/wrapper/diffusion_model.py](diffusion/models/wrapper/diffusion_model.py) | Training, evaluation, EMA, noising, and sampling for raw diffusion networks. |
 | [diffusion/schedulers.py](diffusion/schedulers.py) | Diffusion noise schedules. |
 | [files/notebooks/hpo/generate_notebooks.py](files/notebooks/hpo/generate_notebooks.py) | Build the task/model matrix of thin configuration-driven HPO notebooks. |
-| [files/notebooks/init.py](files/notebooks/init.py) | Shared checkout and runtime setup for standalone repository notebooks. |
-| [files/notebooks/setup_cell.py](files/notebooks/setup_cell.py) | Prepare a notebook checkout and runtime before importing scientific packages. |
-| [files/notebooks/bootstrap.py](files/notebooks/bootstrap.py) | Verify or prepare notebook runtime dependencies before importing TensorFlow or project modules. |
+| [files/notebooks/init.py](files/notebooks/init.py) | Canonical first-cell source, checkout/path setup, and runtime verification/preparation before scientific imports. |
 | [semantic_consolidation/__init__.py](semantic_consolidation/__init__.py) | Public TMCL settings and lazy native trainer import. |
 | [semantic_consolidation/augmentation.py](semantic_consolidation/augmentation.py) | Stateless TensorFlow image augmentation from TMCL, Appendix A. |
 | [semantic_consolidation/experiment.py](semantic_consolidation/experiment.py) | Standalone single-config execution and post-task hybrid state/checkpoint ownership. |

@@ -269,9 +269,11 @@ def make_notebook(task: str, model: str,
         multiple directions exist, otherwise best_value and best_params.
 
     Raises:
-        OSError: If the shared files/notebooks/setup_cell.py bootstrap cannot be read.
-        UnicodeError: If that bootstrap is not valid UTF-8.
+        ImportError: If the shared notebook initializer cannot be imported.
     """
+
+    from files.notebooks.init import notebook_setup_source
+
 
     setup = f'''"""Configuration-driven HPO experiment using the shared task/model APIs.
 
@@ -323,7 +325,7 @@ trials, best, RESULTS_PATH
     return {
         "cells": [
             markdown_cell(task, model, rationale), 
-            code_cell((SOURCE_ROOT / "files" / "notebooks" / "setup_cell.py").read_text(encoding="utf-8"), "bootstrap"), 
+            code_cell(notebook_setup_source(), "bootstrap"), 
             code_cell(setup, "setup"), 
             code_cell(inspect_space, "inspect-space"), 
             code_cell(run, "run-study"), 
