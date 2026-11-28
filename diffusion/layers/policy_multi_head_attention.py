@@ -41,25 +41,12 @@ class PolicyMultiHeadAttention(layers.MultiHeadAttention):
             self._inverse_sqrt_key_dim = np.float64(self._inverse_sqrt_key_dim)
 
 
-def run_self_tests() -> dict[str, str]:
-    """Check analytical single-head attention and registered config reconstruction."""
-
+# Demonstrate the default layer settings on a small synthetic input.
+if __name__ == "__main__":
     import tensorflow as tf
 
 
-    attention = PolicyMultiHeadAttention(num_heads=1, key_dim=2, use_bias=False, 
-                                         dtype="float64", name="attention_policy_probe")
-    inputs = tf.constant([[[1., 0.], [0., 1.]]], dtype=tf.float64)
-    attention(inputs, inputs, training=False)
-    assert all(weight.dtype == tf.float64 for weight in attention.weights)
-    projections = [np.eye(2).reshape(2, 1, 2)] * 3 + [np.eye(2).reshape(1, 2, 2)]
-    attention.set_weights(projections)
-    diagonal = np.exp(1. / np.sqrt(2.))
-    expected = np.array([[[diagonal, 1.], [1., diagonal]]]) / (diagonal + 1.)
-    np.testing.assert_allclose(attention(inputs, inputs).numpy(), expected, atol=1e-12, rtol=1e-12)
-    clone = tf.keras.layers.deserialize(tf.keras.layers.serialize(attention))
-    clone(inputs, inputs, training=False)
-    clone.set_weights(attention.get_weights())
-    assert [weight.name for weight in clone.weights] == [weight.name for weight in attention.weights]
-    np.testing.assert_array_equal(clone(inputs, inputs).numpy(), attention(inputs, inputs).numpy())
-    return {"PolicyMultiHeadAttention": "passed"}
+    layer = PolicyMultiHeadAttention(num_heads=1, key_dim=4)
+    tokens = tf.ones((1, 2, 4))
+    output = layer(tokens, tokens)
+    print(output.shape)

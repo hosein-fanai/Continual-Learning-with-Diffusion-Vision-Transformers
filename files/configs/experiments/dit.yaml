@@ -1,0 +1,59 @@
+# Compact CIFAR-10 starting example; not a tuned or benchmarked configuration.
+# Run from the project root: python __main__.py files/configs/experiments/dit.yaml --train
+# The loader keeps raw pixels and sparse labels; the wrapper owns conversion.
+dataset:
+  name: cifar10
+  preprocess: null
+  onehot_labels: false
+  validation_source: split
+  validation_ratio: 0.1
+  batch_size: 64
+  drop_remainder: false
+
+model:
+  name: diffusion_transformer
+  wrapper_name: diffusion_model
+  show_network_summary: false
+  diffusion_transformer:
+    use_cfg: true
+    timesteps: 1000
+    patch_size: 4
+    dim: 32
+    depth: 2
+    mha_num_heads: 4
+    vit_block_mlp_ratio: 2.0
+  diffusion_model:
+    preprocess_type: standardize
+    use_ema: true
+    test_network_name: ema
+    test_steps: 50
+    noise_loss_coef: 1.0
+
+optimizer:
+  name: adam
+  initial_learning_rate: 0.001
+  schedule: constant
+
+training:
+  task: generation
+  fit_method: fit
+  epochs: 20
+  seed: 42
+  dtype_policy: float32
+  deterministic_ops: true
+  results_path: ./files/results/config_experiments
+  project_tag: dit
+  save_weights: true
+  show_images: false
+  save_gifs: false
+  report_every_epoch: false
+
+reporting:
+  run_trainset_eval: false
+  run_valset_eval: true
+  show_history_plot: false
+  save_history_plot: false
+  show_final_images: false
+  save_final_images: false
+  save_final_gifs: false
+  save_csv: true

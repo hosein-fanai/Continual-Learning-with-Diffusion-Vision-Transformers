@@ -221,7 +221,6 @@ def fresh_teacher_config(
     seeds; all other constructor settings retain their configured values.
     """
 
-
     def copy_value(
         value: object, 
         path: tuple

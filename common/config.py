@@ -34,6 +34,8 @@ from numbers import Integral
 from typing import Any, Literal, TextIO, TypeVar
 from collections.abc import Mapping
 
+from semantic_consolidation.experiment_config import TMCLExperimentConfig
+
 
 SectionT = TypeVar("SectionT")
 
@@ -1841,7 +1843,8 @@ class ModelConfig:
             'dit_encoder_decoder_classifier', 'unet', 'unet_classifier',
             'vae'/'variational_autoencoder', 'vae_classifier', 'cnn', 'dnn', 'pretrained',
             or 'hp-tuned'. None uses legacy with_classifier to select the compact DiT
-            family. Defaults to ``None``.
+            family while still honoring explicit wrapper and generic constructor
+            settings. Defaults to ``None``.
         wrapper_name (str | None): Explicit diffusion wrapper selector: 'diffusion_model',
             'diffusion_classifier', or 'diffusion_classifier_v2'. None lets the model
             factory infer the compatible process wrapper from the raw family and legacy
@@ -2128,6 +2131,9 @@ class ContinuallyLearnConfig(KwargsMixin):
         replay_current_examples (int | None): Optional exact current-data exposure per task
             in fixed-total mode; ``None`` keeps every current example and is required by
             match_current mode. Defaults to ``None``.
+        replay_generation_batch_size (int | None): Maximum images per diffusion replay
+            sampling call. A positive integer sets a separate generation batch size.
+            Defaults to ``None``, which uses ``dataset.batch_size``.
         replay_candidate_multiplier (int): Positive candidate-pool multiplier used before an
             optional cognitive replay gate. Defaults to ``1``.
         replay_selection (str): 'all' keeps the legacy candidate selection;
@@ -2236,6 +2242,7 @@ class ContinuallyLearnConfig(KwargsMixin):
     replay_budget_mode: str = "legacy"
     replay_old_examples: int | None = None
     replay_current_examples: int | None = None
+    replay_generation_batch_size: int | None = field(default=None, kw_only=True)
     replay_candidate_multiplier: int = 1
     replay_selection: str = "all"
     replay_surprise_weight: float = 0.5
@@ -2522,6 +2529,8 @@ class Config:
             settings. Defaults to a fresh ``ContinuallyLearnConfig()`` for each instance.
         reporting (ReportingConfig): Post-training reporting settings. Defaults to a fresh
             ``ReportingConfig()`` for each instance.
+        semantic_consolidation (TMCLExperimentConfig): Optional TMCL phases. Disabled
+            by default; the method selector defaults to post-task hybrid training.
         hpo (dict): Resolved study/trial metadata, sampled values, and selected accuracy
             feedback signal. Defaults to a fresh ``{}`` for each instance.
     """
@@ -2534,6 +2543,7 @@ class Config:
         default_factory=ContinuallyLearnConfig
     )
     reporting: ReportingConfig = field(default_factory=ReportingConfig)
+    semantic_consolidation: TMCLExperimentConfig = field(default_factory=TMCLExperimentConfig)
     hpo: dict = field(default_factory=dict)
 
     def __post_init__(self: Config) -> None:
@@ -2556,6 +2566,7 @@ class Config:
             ContinuallyLearnConfig
         )
         self.reporting = _section(self.reporting, ReportingConfig)
+        self.semantic_consolidation = _section(self.semantic_consolidation, TMCLExperimentConfig)
 
 
 def _section(

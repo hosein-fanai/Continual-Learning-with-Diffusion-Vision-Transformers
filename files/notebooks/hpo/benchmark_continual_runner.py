@@ -159,7 +159,7 @@ def main() -> int:
     if socket.gethostname() != options.expected_hostname:
         raise RuntimeError("The container hostname differs from the requested pilot host.")
     # The admitted runner requires the complete existing project implementation.
-    if not (root / "common/hpo.py").is_file():
+    if not (root / "common/hpo/hpo.py").is_file():
         raise RuntimeError("The pilot requires the complete supplied project checkout.")
     # Framework imports belong to admitted children rather than this coordinator.
     if "tensorflow" in sys.modules or "keras" in sys.modules:
@@ -202,9 +202,9 @@ def main() -> int:
     with (output / "coordinator.log").open("w", encoding="utf-8") as logfile, \
     redirect_stdout(_Tee(sys.stdout, logfile)), redirect_stderr(_Tee(sys.stderr, logfile)):
         try:
-            from common.dit_continual_candidates import candidate_profile
-            from common.dit_continual_runner import budget_summary, make_plan, run_search, search_summary, start_experiment
-            from common.dit_hpo_remote import inspect_remote
+            from common.hpo.dit_continual_candidates import candidate_profile
+            from common.hpo.dit_continual_runner import budget_summary, make_plan, run_search, search_summary, start_experiment
+            from common.hpo.dit_hpo_remote import inspect_remote
 
 
             identity = inspect_remote(

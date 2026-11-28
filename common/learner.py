@@ -60,6 +60,9 @@ from common.replay_buffer import (
 )
 from common.dataloader import get_dataset, _limit_samples, _pad_images
 from common.mechanistic import (
+    BALANCED_SCORED_REPLAY, 
+    REPLAY_SELECTIONS, 
+    SCORED_REPLAY, 
     calibration_metrics, 
     class_centroid_drift, 
     linear_cka, 
@@ -1354,6 +1357,9 @@ def _run_continual_tasks(
     reinstantiate_optimizer: bool = False, 
     current_teacher_factories: Mapping[str, Callable] | None = None, 
     current_teacher_callbacks: Mapping[str, Sequence[tf.keras.callbacks.Callback]] | None = None, 
+    replay_generation_batch_size: int | None = None, 
+    accuracy_stage: object | None = None, 
+    semantic_consolidation: Mapping[str, object] | None = None, 
     verbose: bool | int = True, 
     seed: int | None = None
 ) -> list[float] | dict[str, object]:
@@ -1366,6 +1372,10 @@ def _run_continual_tasks(
     use_generative_model_classifier=True, then fits its discriminator with a separate
     optimizer. Otherwise an external classifier is trained alongside the V2 generator-only
     phase. Replay-only classifier distillation carries an explicit row-provenance mask.
+
+    Optional semantic_consolidation selects post-task TMCL on real current images,
+    after ordinary fitting and before evaluation, teacher snapshots and checkpointing.
+    It requires a fixed native DiT vocabulary and preserves separate optimizer state.
 
     Diffusion runs retain raw loader images across tasks and replay. The wrapper's
     preprocess_type controls its model coordinates; its public preprocess/postprocess
@@ -1416,8 +1426,8 @@ def _run_continual_tasks(
             Defaults to ``None``.
         use_loaded_opt (bool): Whether standalone classifier construction rebuilds the
             optimizer configuration from its saved template. Defaults to ``False``.
-        batch_size (int): Number of examples per training/evaluation/replay-generation
-            batch; partial task batches are retained. Defaults to ``128``.
+        batch_size (int): Number of examples per training and evaluation batch. Also
+            supplies the default diffusion replay batch size. Defaults to ``128``.
         epochs (int): Ordinary per-phase epochs; progressive generator phases instead use
             their stage/final budgets. Defaults to ``100``.
         fit_method (str): fit uses ordinary training; fit_progressively requires a diffusion
@@ -1469,7 +1479,9 @@ def _run_continual_tasks(
         replay_selection (str): all preserves candidates up to the budget; uniform selects
             by class-balanced quotas; random samples without class balancing. confidence,
             surprise, and confidence_surprise rank teacher scores and require a diffusion
-            classifier teacher. Defaults to ``'all'``.
+            classifier teacher. Prefix any of the three score names with balanced_
+            to keep the top candidates within each old conditioning class's quota.
+            Defaults to ``'all'``.
         replay_surprise_weight (float): Relative surprise contribution in
             confidence_surprise selection. Must lie in [0, 1] whenever the selector is
             called; other strategies do not use it in their score. Defaults to ``0.5``.
@@ -1623,6 +1635,13 @@ def _run_continual_tasks(
             Optional callbacks for each current specialist fit, replacing shared phase
             callbacks for that role. This option does not support checkpoint save/resume.
             None retains the existing callback selection.
+        replay_generation_batch_size (int | None): Maximum images per diffusion replay
+            sampling call. Defaults to ``None``, which uses ``batch_size``.
+        accuracy_stage (object | None): Optional HPO task-boundary owner with
+            restore and finish hooks for a fresh-optimizer, accuracy-only V1 run.
+        semantic_consolidation (Mapping[str, object] | None): Optional serialized
+            enabled hybrid TMCL configuration. None retains ordinary training.
+            Semantic phases use current real images and completed-task recovery.
         verbose (bool | int): Training/reporting verbosity, replay-generation progress,
             generated-sample variation metrics, and whether task summaries and history
             plots are displayed.
@@ -1653,6 +1672,13 @@ def _run_continual_tasks(
             propagate from their owning APIs.
     """
 
+    # Task-only promotion retains V1 student weights and reconstructs its two fresh phases.
+    if accuracy_stage is not None and not (
+        reinstantiate_optimizer and use_generative_model_classifier and not train_classifier_separately
+        and isinstance(generative_model, DiffusionClassifier) and not use_buffer
+    ):
+        raise ValueError("Accuracy stages require the V1 joint classifier, fresh optimizer, and generated replay.")
+
     # Resetting the student cannot silently reset independent phases or recovered state.
     if reinstantiate_optimizer:
         # Current specialists own independent optimizers; a mutable previous teacher does not.
@@ -1679,13 +1705,14 @@ def _run_continual_tasks(
                 "reinstantiate_optimizer does not support checkpoint save/resume."
             )
 
-    # Explicit update and candidate counts must preserve their declared integer budgets.
+    # Update counts, candidate multipliers and sampling chunks require whole examples.
     for name, value in (
         ("optimizer_steps_per_epoch", optimizer_steps_per_epoch), 
-        ("replay_candidate_multiplier", replay_candidate_multiplier)
+        ("replay_candidate_multiplier", replay_candidate_multiplier), 
+        ("replay_generation_batch_size", replay_generation_batch_size)
     ):
-        # Only the optional update budget may be omitted.
-        if value is None and name == "optimizer_steps_per_epoch":
+        # The update budget and generation batch size have automatic defaults.
+        if value is None and name != "replay_candidate_multiplier":
             continue
 
         # Reject coercions that silently change exposure or remove all replay candidates.
@@ -1693,6 +1720,10 @@ def _run_continual_tasks(
         not isinstance(value, (int, np.integer)) or \
         value < 1:
             raise ValueError(f"{name} must be a positive integer.")
+
+    generation_batch_size = (
+        batch_size if replay_generation_batch_size is None else int(replay_generation_batch_size)
+    )
 
     # A committed checkpoint owns the already-materialized stochastic
     # schedule. Reading it before schedule construction avoids changing class
@@ -1880,6 +1911,22 @@ def _run_continual_tasks(
         list(range(int(boundaries[index]), int(boundaries[index + 1])))
         for index in range(len(group_sizes))
     ]
+
+    semantic_trainer = None
+    # Hybrid TMCL owns a persistent modulation bank on one fixed native backbone.
+    if semantic_consolidation is not None and semantic_consolidation.get("enabled", False):
+        from semantic_consolidation.experiment import HybridTMCL
+
+
+        # Topology changes, alternative task promotion and partial recovery need distinct protocols.
+        if (not use_generative_model_classifier or use_buffer or not keep_same_model
+                or fit_method != "fit" or accuracy_stage is not None
+                or getattr(generative_model, "checkpoint_interval", 0) > 0):
+            raise ValueError("Hybrid TMCL requires fixed DiT CLF task training and completed-task recovery.")
+        semantic_trainer = HybridTMCL(
+            generative_model, internal_task_groups, semantic_consolidation, 
+            dataset_seed=dataset_seed, seed=seed
+        )
 
     # Only ordinary and progressive fitting are supported by the continual loop.
     if fit_method not in ("fit", "fit_progressively"):
@@ -2250,23 +2297,19 @@ def _run_continual_tasks(
         )
     replay_candidate_multiplier = int(replay_candidate_multiplier)
     replay_selection = str(replay_selection).lower()
-    replay_selection_names = {
-        "all", "uniform", "random", "confidence", "surprise", 
-        "confidence_surprise"
-    }
     # Reject replay selectors outside the implemented candidate-selection methods.
-    if replay_selection not in replay_selection_names:
+    if replay_selection not in REPLAY_SELECTIONS:
         raise ValueError(
             "replay_selection must be one of "
-            f"{sorted(replay_selection_names)}."
+            f"{sorted(REPLAY_SELECTIONS)}."
         )
-    # Uniform quotas preserve balance; unrestricted selection or truncation may not.
+    # Only class quotas or an untruncated balanced pool preserve exact match-current exposure.
     if replay_budget_mode == "match_current" and not (
-        replay_selection == "uniform"
+        replay_selection == "uniform" or replay_selection in BALANCED_SCORED_REPLAY
         or replay_selection == "all" and replay_candidate_multiplier == 1
     ):
         raise ValueError(
-            "match_current replay requires selection='uniform', or selection='all' "
+            "match_current replay requires 'uniform', a balanced scored selector, or 'all' "
             "with replay_candidate_multiplier=1, to preserve equal class counts."
         )
     replay_surprise_weight = float(replay_surprise_weight)
@@ -2510,11 +2553,7 @@ def _run_continual_tasks(
                             ) or generative_model.get_teacher_network(other_name)
                             generative_model._check_teacher_optimizer(optimizer, other_owner)
 
-    scored_replay_selection = replay_selection in {
-        "confidence", 
-        "surprise", 
-        "confidence_surprise"
-    }
+    scored_replay_selection = replay_selection in SCORED_REPLAY
     # Confidence and surprise selection require a diffusion classifier teacher.
     if scored_replay_selection and not isinstance(
         generative_model, DiffusionClassifier
@@ -2594,10 +2633,10 @@ def _run_continual_tasks(
     # Display preferences belong to this run, not to the serializable model.
     show_network_summary = True if show_network_summary is None else bool(show_network_summary)
 
-    # Continual diffusion models need a vocabulary that can grow at task boundaries.
+    # Ordinary diffusion streams grow their vocabulary; hybrid TMCL retains one fixed backbone.
     if isinstance(generative_model, DiffusionModel) and not getattr(
         generative_model.network, "dynamic_num_classes", False
-    ):
+    ) and semantic_trainer is None:
         raise ValueError(
             "Continual diffusion networks must be initialized with "
             "num_classes=None."
@@ -2736,6 +2775,9 @@ def _run_continual_tasks(
                     if optimizer is not None:
                         objects[name + "_teacher_" + attribute] = optimizer
 
+        # Include semantic heads, gates, moments and optional SI target in the same atomic boundary.
+        if semantic_trainer is not None:
+            objects.update(semantic_trainer.checkpoint_trackables())
         return objects
 
 
@@ -3217,6 +3259,11 @@ def _run_continual_tasks(
             "initial_teacher_runtime": initial_teacher_runtime
         }
     }
+    # Per-chunk seeds make a separate diffusion generation batch size part of recovery.
+    if (use_generative_replay and isinstance(generative_model, DiffusionModel)
+            and generation_batch_size != batch_size):
+        run_descriptor["replay"]["generation_batch_size"] = generation_batch_size
+
     # Extra runtime identities enter only new-mode fingerprints, preserving legacy runs.
     if dataset_seed is not None:
         run_descriptor["data"]["dataset_seed"] = dataset_seed
@@ -3261,6 +3308,9 @@ def _run_continual_tasks(
         # Models without the optional protocol retain their existing checkpoint identity.
         else:
             model_task_hooks = ()
+    # Semantic phase settings are part of the ordinary run's recovery identity.
+    if semantic_trainer is not None:
+        run_descriptor["semantic_consolidation"] = deepcopy(dict(semantic_consolidation))
     run_fingerprint = fingerprint_state(run_descriptor)
     # Progress and its base boundary must authenticate the same complete treatment.
     if fit_progress_checkpoint is not None and fit_progress_checkpoint.fingerprint != run_fingerprint:
@@ -3313,6 +3363,9 @@ def _run_continual_tasks(
         "task_resource_metrics": [], 
         "task_mechanistic_metrics": []
     }
+    # Semantic histories remain absent for unchanged ordinary continual experiments.
+    if semantic_trainer is not None:
+        task_state["semantic_histories"] = []
     acc_list = task_state["accuracies"]
     ensemble_acc_list = task_state["ensemble_accuracies"]
     histories = task_state["histories"]
@@ -3367,6 +3420,14 @@ def _run_continual_tasks(
         # Keep a recovery cursor within the authoritative saved schedule.
         if start_task_index > len(internal_task_groups):
             raise ValueError("Checkpoint task cursor exceeds this schedule.")
+
+        # Rebuild semantic variables before topology authentication and TensorFlow restoration.
+        if semantic_trainer is not None:
+            semantic_state = saved.get("semantic_consolidation_state")
+            # A checkpoint cannot omit phases that should have completed with its ordinary tasks.
+            if not isinstance(semantic_state, dict) or len(semantic_state.get("records", [])) != start_task_index:
+                raise ValueError("Checkpoint semantic session count does not match its completed tasks.")
+            semantic_trainer.prepare_restore(semantic_state)
 
         completed_groups = internal_task_groups[:start_task_index]
         validator = getattr(generative_model, "validate_task_checkpoint_state", None)
@@ -3499,6 +3560,9 @@ def _run_continual_tasks(
             expected_fingerprint=run_fingerprint, 
             assert_consumed=True
         )
+        # Python semantic history is restored only after all model/optimizer tensors were consumed.
+        if semantic_trainer is not None:
+            semantic_trainer.finish_restore(saved["semantic_consolidation_state"])
         # Recreate model-owned Python state before reinstating the saved random streams.
         if model_task_hooks:
             model_task_hooks[2](saved["model_task_state"], completed_tasks=start_task_index)
@@ -3523,6 +3587,12 @@ def _run_continual_tasks(
     # Discovery can skip an invalid future slot; reject that occupied root before retraining.
     if save_task_checkpoints and checkpoint_dir is not None:
         validate_checkpoint_destination(checkpoint_dir, start_task_index, len(internal_task_groups))
+
+    # A promoted trial starts at its task boundary with the explicitly fresh optimizer.
+    if accuracy_stage is not None:
+        start_task_index = accuracy_stage.restore(
+            generative_model, internal_task_groups, original_task_groups, rng, use_distillation, snapshot_network_name
+        )
 
     for task_index in range(start_task_index, len(internal_task_groups)):
         _validate_recovery_identity()
@@ -4002,20 +4072,35 @@ def _run_continual_tasks(
                 expected_candidate_ids, y_train
             )
             task_replay_cache_context = replay_cache_context
+            cache_file = None
             # Cache reuse requires the same learned generator, not only its initialization.
             if replay_cache_mode != "off":
-                task_replay_cache_context = fingerprint_state({
+                generator_context = fingerprint_state({
                     "initial_context": replay_cache_context, 
                     "generator_weights": _model_weight_descriptor(generative_model)
                 })
-            # Create a candidate-cache path only when caching is enabled.
-            cache_file = _replay_cache_path(
-                replay_cache_dir, 
-                task_index, 
-                old_original_classes, 
-                candidate_count, 
-                context_fingerprint=task_replay_cache_context
-            ) if replay_cache_mode != "off" else None
+                task_replay_cache_context = generator_context
+                # Diffusion draws use one random stream per generation batch.
+                if isinstance(generative_model, DiffusionModel):
+                    task_replay_cache_context = fingerprint_state({
+                        "generator_context": generator_context, 
+                        "generation_batch_size": generation_batch_size
+                    })
+                cache_file = _replay_cache_path(
+                    replay_cache_dir, task_index, old_original_classes, candidate_count, 
+                    context_fingerprint=task_replay_cache_context
+                )
+                # Older diffusion caches used shared training batches and the generator-only key.
+                if (replay_cache_mode in ("read", "read_write") and isinstance(generative_model, DiffusionModel)
+                        and generation_batch_size == batch_size and not cache_file.exists()):
+                    legacy_cache_file = _replay_cache_path(
+                        replay_cache_dir, task_index, old_original_classes, candidate_count, 
+                        context_fingerprint=generator_context
+                    )
+                    # Read an existing legacy archive under its original identity.
+                    if legacy_cache_file.is_file():
+                        cache_file = legacy_cache_file
+                        task_replay_cache_context = generator_context
             read_cached_pool = replay_cache_mode == "read" or (
                 replay_cache_mode == "read_write"
                 and cache_file is not None and cache_file.is_file()
@@ -4079,7 +4164,7 @@ def _run_continual_tasks(
                     x_buffer = _sample_diffusion_replay(
                         generative_model, 
                         y_buffer_ids, 
-                        batch_size, 
+                        generation_batch_size, 
                         empty_samples=x_train[:0], 
                         verbose=verbose, 
                         seed=candidate_seed
@@ -4525,7 +4610,7 @@ def _run_continual_tasks(
                         teacher_fit_options["fit_method"] = fit_method
                     teacher_fit_options["teacher_name"] = name
                     teacher_history[name] = _train_task_model(
-                        generative_model, current_teacher_trainset, current_teacher_valset, 
+                        generative_model, current_teacher_trainset, current_teacher_valset if accuracy_stage is None else None, 
                         task_callbacks=current_teacher_callbacks[name] if name in current_teacher_callbacks else _phase_callbacks(
                             "val_loss" if current_teacher_valset is not None else "loss", 
                             default_mode="min", include_generative=name == "noise"
@@ -4638,7 +4723,7 @@ def _run_continual_tasks(
             generative_history = _train_task_model(
                 generative_model, 
                 generative_trainset, 
-                generative_valset, 
+                generative_valset if accuracy_stage is None else None, 
                 task_callbacks=_phase_callbacks(
                     "val_loss" if generative_valset is not None else "loss", 
                     default_mode="min", 
@@ -4698,6 +4783,25 @@ def _run_continual_tasks(
         # Runs without a generator have no generative training history.
         else:
             generative_history = None
+
+        # TMCL sees only newly introduced real rows, independently of replay or cumulative fitting.
+        if semantic_trainer is not None:
+            semantic_images, semantic_labels = _select_classes(all_x_train, all_y_train, new_classes)
+            semantic_record = semantic_trainer.run_session(
+                task_index, semantic_images, _label_ids(semantic_labels), verbose=verbose
+            )
+            task_state["semantic_histories"].append(semantic_record)
+            task_resource["semantic_updates"] = {
+                phase: semantic_record[phase]["updates"]
+                for phase in ("pretrain", "acquisition", "consolidation")
+            }
+
+        # A staged trial scores its selected readout once, after completing this task.
+        if accuracy_stage is not None:
+            eval_x, eval_y = (x_val, y_val) if experiment_phase == "development" else (x_test, y_test)
+            return accuracy_stage.finish(
+                generative_model, eval_x, eval_y, internal_task_groups[:task_index + 1], rng, task_resource
+            )
 
         # Compare the frozen slow/previous trace with the updated student on
         # a bounded old-class training probe. This is optional and never reads
@@ -4965,6 +5069,9 @@ def _run_continual_tasks(
                 "trackable_topology": trackable_topology, 
                 "trackable_topology_fingerprint": fingerprint_state(trackable_topology)
             }
+            # Persist semantic Python state beside its tensors in this task's atomic checkpoint.
+            if semantic_trainer is not None:
+                checkpoint_state["semantic_consolidation_state"] = semantic_trainer.checkpoint_state()
             # A retained teacher can differ from the student in vocabulary and depth.
             if trainable_teacher and getattr(generative_model, "_teacher_model", None) is not None:
                 checkpoint_state["teacher_training_state"] = _teacher_training_state()

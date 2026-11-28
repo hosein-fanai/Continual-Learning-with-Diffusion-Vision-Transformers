@@ -133,11 +133,11 @@ def child(request_path: str | Path) -> None:
     root = Path(request["checkout"])
     sys.path.insert(0, str(root))
     os.chdir(root)
-    from common.dit_hpo_remote import managed_parallel_coordinator
+    from common.hpo.dit_hpo_remote import managed_parallel_coordinator
 
 
     with managed_parallel_coordinator(root, request["identity"]) as context:
-        from common.hpo import run_hpo
+        from common.hpo.hpo import run_hpo
 
 
         study = run_hpo(
@@ -232,7 +232,7 @@ def run_check(arguments: argparse.Namespace) -> dict[str, Any]:
     trials = max(concurrent_trials, len(branches))
     sys.path.insert(0, str(root))
     os.chdir(root)
-    from common.dit_hpo_remote import inspect_remote, launch_worker
+    from common.hpo.dit_hpo_remote import inspect_remote, launch_worker
 
 
     identity = inspect_remote(

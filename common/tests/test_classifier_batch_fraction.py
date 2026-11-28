@@ -491,7 +491,7 @@ class ClassifierBatchFractionTests(unittest.TestCase):
         self.assertEqual(int(wrapper.accuracy_tracker.count), 4)
         self.assertEqual(int(wrapper.noise_loss_tracker.count), 4)
 
-    def test_validation_and_serialization_factory_semantic_adapter(self) -> None:
+    def test_validation_serialization_and_native_factory(self) -> None:
         """Validate the opt-in contract and persist fractions across public construction paths."""
 
         self.assertEqual(DiffusionClassifierConfig().clf_train_batch_fraction, 0.0)
@@ -525,18 +525,6 @@ class ClassifierBatchFractionTests(unittest.TestCase):
                           task="joint", class_num=2, image_shape=(4, 4, 1), 
                           show_network_summary=False, seed=811)
         self.assertEqual(built.clf_train_batch_fraction, 0.3)
-        from semantic_consolidation.model import adapt_model
-
-
-        wrapper.train_step((self.images, self.labels))
-        adapted = adapt_model(wrapper, controller=None)
-        self.assertIs(adapted.network, wrapper.network)
-        self.assertIs(adapted.optimizer, wrapper.optimizer)
-        self.assertEqual(adapted.clf_train_batch_fraction, 0.3)
-        self.assertEqual(adapted.get_config()["clf_train_batch_fraction"], 0.3)
-        result = tf.function(adapted.train_step)((self.images, self.labels))
-        self.assertTrue(np.isfinite(float(result["classifier_loss"])))
-        self.assertEqual(int(adapted.optimizer.iterations), 2)
 
 
 # Permit direct execution of this focused regression suite.

@@ -117,6 +117,46 @@ class MechanisticLabelTests(unittest.TestCase):
         self.assertEqual(result["accuracy"], 1.)
         self.assertEqual(result["nll"], 0.)
 
+    def test_balanced_ranked_replay_keeps_top_scores_per_conditioning_class(self) -> None:
+        """A short class donates its unused quota, with unchanged ranking within each class."""
+
+        labels = np.array([0, 1, 1, 1, 1, 2, 2, 2, 2])
+        rows = np.arange(len(labels))
+        probs = np.array([
+            [.50, .30, .20], [.56, .39, .05], [.58, .38, .04], 
+            [.60, .37, .03], [.61, .36, .03], [.90, .05, .05], 
+            [.93, .03, .04], [.95, .02, .03], [.97, .01, .02]
+        ])
+        for score in ("confidence", "surprise", "confidence_surprise"):
+            with self.subTest(score=score):
+                global_rank, _, _ = select_replay_candidates(rows, labels, 9, score, probs, seed=7)
+                np.testing.assert_array_equal(labels[global_rank[:4]], [2, 2, 2, 2])
+                method = "balanced_" + score
+                ranked, chosen_labels, info = select_replay_candidates(rows, labels, 7, method, probs, seed=7)
+                self.assertEqual(info["class_counts"], {"0": 1, "1": 3, "2": 3})
+                self.assertEqual(info["strategy"], method)
+                self.assertIn("selected_score_mean", info)
+                for label, count in [(0, 1), (1, 3), (2, 3)]:
+                    expected = global_rank[labels[global_rank] == label][:count]
+                    np.testing.assert_array_equal(ranked[chosen_labels == label], expected)
+                with self.assertRaisesRegex(ValueError, "requires probabilities"):
+                    select_replay_candidates(rows, labels, 7, method)
+
+    def test_balanced_score_underfilled_remainder_and_ties_are_seeded(self) -> None:
+        """A fractional round samples classes and tied candidates reproducibly without replacement."""
+
+        labels = np.repeat(np.arange(4), 3)
+        rows = np.arange(len(labels))
+        probs = np.full((len(rows), 4), .25)
+        recipients = set()
+        for seed in range(20):
+            first = select_replay_candidates(rows, labels, 2, "balanced_confidence", probs, seed=seed)
+            second = select_replay_candidates(rows, labels, 2, "balanced_confidence", probs, seed=seed)
+            np.testing.assert_array_equal(first[0], second[0])
+            self.assertEqual(len(set(first[1])), 2)
+            recipients.update(first[1])
+        self.assertEqual(recipients, set(range(4)))
+
     def test_invalid_metric_labels_and_calibration_settings_fail(self) -> None:
         """Reject ambiguous identities and undefined calibration partitions.
 

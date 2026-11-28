@@ -11,28 +11,9 @@ diffusion training.
 This is a **TMCL-derived DiT adaptation**. CIFAR-10 experiments, the native DiT
 and its declared block-feature endpoints differ from the paper's continual-learning
 benchmark and ConViT architecture. An implemented loss or passing correctness
-test does not establish benchmark reproduction or improved retention. The
-[experiment protocol](../experiments/paper_replication_diagnostics/TMCL_PROTOCOL.md)
-defines the proposed paired experiments, evaluation and compute gates.
-
-## Relationship to the existing semantic route
-
-The original `RouteController`, `RouteSettings`, YAML runner and HPO notebooks
-remain the joint-diffusion semantic route described in [README.md](README.md).
-Its `image_augmentation: tmcl` setting selects image transforms only. It does
-**not** select `TMCLTrainer`, multiview Barlow VI/MI, or internal transformer
-modulations. Its original InfoNCE/feature-distillation objectives and existing
-checkpoints retain their meaning.
-
-| Component | Existing joint-diffusion route | New `TMCLTrainer` path |
-|---|---|---|
-| Base learning | Joint classifier/denoiser fits precede extra phases | VI pretraining, then acquisition and VI/MI consolidation |
-| Acquisition loss | Existing OPL-inspired squared cross-cosine separation | Official OPL with mean absolute cross-cosine separation |
-| Modulation locations | Hidden classifier-projection features | Native attention Q/K/V/output and MLP linear outputs throughout the DiT |
-| Consolidation objective | InfoNCE or feature MSE, with route-specific CE controls | Separate VI and MI multiview Barlow objectives |
-| Training images | Supplied current/generated-replay pool | Supplied current-session RGB images only |
-| Retained memory | Route-specific old gates and native teachers | Class-specific layer modulations |
-| Classification endpoint | Existing trained classifier | Separately fitted frozen-feature readout |
+test does not establish benchmark reproduction or improved retention. This guide
+defines the entry point, data boundaries, optimizer choices and evaluation
+protocol without relying on a separate experiment directory.
 
 ## Entry point and inputs
 
@@ -43,23 +24,85 @@ The adapter uses clean inputs, timestep zero and the CFG null condition.
 Class IDs select modulations; they are not supplied as class-conditioning
 inputs to the native feature network.
 
-The following is an integration sketch for a remote runner, not a dataset
-loader or a standalone campaign command. `wrapper`, `task_classes` and the
-three current-session arrays must already exist under the frozen protocol.
+The following construction example creates a native six-block RGB DiT: five
+main blocks followed by one classifier block. All six are ancestors of its
+feature endpoint, so the default last-four-block linear readout is supported.
+The patch size, width and head count are explicit; they do not turn these DiT
+blocks into the paper's ConViT positional-attention blocks. This is a declared
+CIFAR-10 adaptation, not a reproduced or tuned CIFAR-10 benchmark recipe.
+
+Run model construction, training and readout fitting in the chosen execution
+environment. This example does not download data or launch training merely by
+constructing the wrapper. `training.task = "joint"` selects the existing
+factory's fixed wrapper return type; it does not start a joint fit. Only
+`TMCLTrainer.run_session` below controls representation training, with its own
+optimizers. The unused wrapper optimizer has a constant schedule so construction
+does not need an invented dataset length.
 
 ```python
+from common.config import Config
+from common.model import get_model
+from common.runtime import configure_runtime
 from semantic_consolidation.tmcl import TMCLTrainer
 from semantic_consolidation.tmcl_config import TMCLSettings
 
 
+configure_runtime(dtype_policy="float32", deterministic_ops=True, seed=101)
+config = Config()
+config.training.task = "joint"
+config.training.seed = 101
+config.training.dtype_policy = "float32"
+config.training.deterministic_ops = True
+config.dataset.name = "cifar10"
+config.dataset.preprocess = None
+config.dataset.onehot_labels = False
+config.optimizer.schedule = "constant"
+config.model.name = "dit_classifier"
+config.model.wrapper_name = "diffusion_classifier"
+config.model.show_network_summary = False
+config.model.kwargs = {
+    "num_classes": 10, "image_size": 32, "channels": 3, 
+    "patch_size": 4, "dim": 384, "cond_dim": 384, 
+    "depth": 5, "mha_num_heads": 12, "vit_block_mlp_ratio": 4., 
+    "ln_no_adaptation": True, "droppath_rate": 0., 
+    "vit_block_dropout_rate": 0., "vit_block_attention_dropout_rate": 0., 
+    "clf_depth": 1, "clf_mha_num_heads": 12, "clf_vit_block_mlp_ratio": 4., 
+    "clf_ln_no_adaptation": True, "clf_droppath_rate": 0., 
+    "clf_vit_block_dropout_rate": 0., "clf_vit_block_attention_dropout_rate": 0., 
+    "classifier_only_cls_token": True, "clf_cls_token_type": "new_weight", 
+    "classifier_only_distil_token": True, "clf_distil_token_type": None, 
+    "feature_aggregation_ids_dict": {1: [5]}, 
+    "force_global_avg_pooling": False, "classifier_mlp_ratio": 1, 
+    "classifier_dropout_rate": 0., "use_cfg": True, "timesteps": 1000, 
+    "build": True
+}
+config.model.wrapper_kwargs = {
+    "preprocess_type": "standardize", "use_ema": False, 
+    "test_network_name": "raw", "test_noisified_min_timesteps": 0, 
+    "test_noisified_max_timesteps": 0
+}
+wrapper = get_model(config)
+task_classes = [[0, 1], [2, 3], [4, 5], [6, 7], [8, 9]]
 settings = TMCLSettings(seed=101)
 trainer = TMCLTrainer(wrapper, task_classes, settings)
-record = trainer.run_session(
-    wrapper.preprocess(current_raw_images), 
-    wrapper.preprocess(current_labelled_raw_images), 
-    current_labelled_class_ids, verbose=0
-)
-boundary = trainer.save("artifacts/tmcl/seed-101")
+readout_identity = trainer.adapter.readout_spec(4)
+```
+
+Supply `prepared_sessions` as five ordered triples of NumPy arrays
+`(current_raw_images, current_labelled_raw_images, current_labelled_class_ids)`
+matching `task_classes`. Each image array is `[N, 32, 32, 3]` in raw `[0,255]`
+coordinates; each label array is a one-dimensional integer vector. Choose and
+record the actual class order, label fraction, labelled indices, training split
+and seed before the run. The example's consecutive class order is illustrative.
+
+```python
+for current_raw_images, current_labelled_raw_images, current_labelled_class_ids in prepared_sessions:
+    record = trainer.run_session(
+        wrapper.preprocess(current_raw_images), 
+        wrapper.preprocess(current_labelled_raw_images), 
+        current_labelled_class_ids, verbose=0
+    )
+    boundary = trainer.save("artifacts/tmcl/seed-101")
 ```
 
 Call `run_session` once for each scheduled task in order. The full
@@ -76,11 +119,16 @@ Use `wrapper.preprocess` once on raw pixels; do not preprocess an already
 normalized array again. No official-test images belong in these training
 arrays. Data loading and evaluation are external to this trainer.
 
-The reference DiT recipe should set `ln_no_adaptation=True` and
-`clf_ln_no_adaptation=True` when constructing its native model, as specified in
-the experiment protocol. This avoids interpreting initially closed native
-condition-adaptive residual branches as learned class modulation. Changing
-that architecture setting is a separately recorded adaptation.
+The construction sets `ln_no_adaptation=True` and `clf_ln_no_adaptation=True`.
+This avoids initially closed native condition-adaptive residual branches while
+class modulation remains owned by the separate TMCL bank. The existing native
+DiT supports these flags; no change to shared diffusion layers is needed.
+Keeping condition-adaptive normalization, changing pooling or enabling
+dropout/stochastic depth changes the declared backbone recipe. Acquisition and
+frozen evaluation run in inference mode; VI and MI run in training mode, so
+any enabled stochastic layers are active in both live and stopped MI forwards.
+Keep the native architecture and class-head size fixed throughout the run;
+The representation architecture stays fixed across sessions.
 
 ## Phases and trainable state
 
@@ -195,7 +243,8 @@ and [training implementation](https://github.com/Dendritic-Learning-Group/tmcl/b
 | Redundancy and views | Both specify lambda 0.005 and four views | `redundancy_weight=0.005`, `augmentation_views=4` |
 | Projector width | Paper prints first width 2028; source uses 2048 | Three 2048-wide layers, with hidden BatchNorm/ReLU; separate VI and MI projectors |
 | Session-end resets | Paper resets projectors and predictors; launcher disables reset, and source reset branch omits the predictor | Default resets both projectors and enabled predictors in place; optimizer state is retained; an SI snapshot precedes reset |
-| Representation optimizer | Source preserves optimizer state across sessions | Persistent `TMCLAdamW` state for backbone/VI, MI/predictor and optional SI predictor; one-dimensional bias/normalization parameters excluded from feedforward decay |
+| Representation optimizer | Source preserves optimizer state across sessions and exempts biases/normalization parameters from decay | Persistent `TMCLAdamW` state for backbone/VI, MI/predictor and optional SI predictor; decay exclusions follow native layer/parameter ownership, not tensor rank |
+| Gradient clipping | Released launcher uses a norm threshold of 3.0 | `gradient_clip_norm=3.0` clips one global gradient norm per update; representation groups share a single clipping coefficient; `None` explicitly disables clipping |
 | Representation LR | Source supplies session-one schedule concatenation and batch scaling | Session-one pretraining/consolidation share a cosine curve; later sessions restart the curve, preserving moments; peak base LR scaled by `batch_size/256`, minimum `1e-6` |
 | Acquisition optimizer | Source has persistent modulation optimizer and depth-dependent decay | A separate optimizer for each new class; only its selected updates advance its moments; old gates remain exact; cosine depth decay `0.4` to `0.04`, minimum LR `1e-5` |
 | Modulation decay | Paper names affine gain; released code stores its residual around identity | Decay stored gain residual toward zero (effective gain toward one) and affine bias toward zero; no decay toward zero effective gain |
@@ -230,6 +279,26 @@ parameters with the same update frequency; this does not claim equivalence
 for arbitrary intermittently omitted parameters within one group. Numerical
 kernel order and random streams remain backend differences.
 
+`gradient_clip_norm=3.0` applies to acquisition and representation updates.
+For VI/MI/SI, gradients of the complete weighted loss are collected before any
+optimizer changes a parameter. One norm is computed across every connected
+gradient in the backbone/VI, MI/predictor and enabled SI-predictor groups. If
+that norm exceeds the threshold, all groups receive the same scale factor.
+The resulting groups then use their separate Adam clocks. Clipping each group
+independently would change the relative update scales and is not the
+implemented policy. `TMCLSettings(gradient_clip_norm=None)` is the explicit
+unclipped ablation. These settings are independent of the unused wrapper
+optimizer.
+
+Feedforward decay exclusions are selected by each variable's owning layer and
+parameter role. Biases and normalization parameters are exempt even when they
+have multiple axes, such as attention projection biases. Ordinary trainable
+vectors are not exempt merely because they have rank one. Native adaptive
+normalization's conditioning Dense kernels, when present, remain ordinary
+decayed parameters; their biases are exempt. This reproduces the reference
+bias/normalization grouping without changing the separate, explicit
+depth-dependent modulation decay.
+
 The native head initializers reproduce uniform `[-1/sqrt(fan_in),
 1/sqrt(fan_in)]` distributions, including enabled biases, using TensorFlow
 random streams. BN training uses population variance, while its running
@@ -262,6 +331,41 @@ boundary, including classes not yet encountered in representation training.
 For the CIFAR-10 adaptation this means all ten classes. A seen-only vocabulary
 is a separately labelled adaptation and cannot populate the paper's future-task
 transfer matrix.
+
+For a frozen boundary, the actual evaluation APIs can be called as follows.
+`probe_train_raw_images` and `probe_train_class_ids` contain the declared
+full-vocabulary training bank; `evaluation_raw_images` and
+`evaluation_class_ids` contain the separately declared evaluation split.
+Labels retain the original IDs used by `task_classes`, not a private remapping.
+Use validation for development and reserve official-test results for the fixed
+evaluation protocol. The default linear probe requires at least 1024 training
+rows; the kNN bank requires at least 20 rows. Supplying these arrays grants no
+permission to reuse evaluation images for representation training.
+
+```python
+from semantic_consolidation.tmcl_evaluation import knn_evaluate, linear_evaluate
+
+
+benchmark_classes = list(range(10))
+probe_images = wrapper.preprocess(probe_train_raw_images)
+evaluation_images = wrapper.preprocess(evaluation_raw_images)
+linear_result = linear_evaluate(
+    trainer.adapter, probe_images, probe_train_class_ids, 
+    evaluation_images, evaluation_class_ids, benchmark_classes, 
+    task_classes=task_classes, verbose=0, seed=101
+)
+knn_result = knn_evaluate(
+    trainer.adapter, probe_images, probe_train_class_ids, 
+    evaluation_images, evaluation_class_ids, benchmark_classes, 
+    task_classes=task_classes
+)
+```
+
+Evaluate each completed session boundary if a full task-by-session trajectory
+is needed; evaluating only the last boundary cannot recover earlier rows.
+These calls return dictionaries, including metrics and feature identity. Save
+them with the matching checkpoint/session identity and split manifest. The
+linear result also contains the fitted head's numeric weights and history.
 
 The linear readout concatenates pooled outputs of the last four actual blocks
 on the classifier's sequential ancestor path, including the classifier suffix.
@@ -315,60 +419,18 @@ distributed/synchronized Barlow statistics and old-image replay are not
 implemented in this path. A UNet replay generator is a separate experimental
 axis; its availability does not make a UNet semantic adapter available.
 
-## Validation and experiment status
+## Verification
 
-The latest targeted qualification on 2026-10-13 passed **127 tests in 110.110 seconds**, with zero
-failures, errors or skips. Its receipt timestamp is
-`2026-10-13T03:08:27.919425+00:00`. Source contracts also passed across all 63
-semantic Python files: 91 classes, 755 functions and 922 branches. This
-qualification includes the augmentation-only `tf.function` optimization;
-feature hooks, sampling, gradient tapes and optimizer application remain
-eager. Three added tests check seed/view parity, one dynamic-batch trace and
-state/RNG preservation without tracing the adapter.
+Run the package tests in a separate process using TensorFlow 2.20.0 and Keras
+3.11.2:
 
-On the verified A100, a standalone batch-256/four-view augmentation profile
-decreased from `12.3559` to `0.970161` seconds, a `12.74x` component speedup,
-with parity within the stated `2e-6` tolerance. This is **not** a measured
-`12.74x` training speedup. The completed full-size phase timings were1.84038s
-for VI,0.74513s for acquisition,3.29473s for VI+MI and4.30833s for VI+MI+SI,
-per update over five measurements after two warmups. See the
-[timing record](../experiments/paper_replication_diagnostics/TIMING.md) for
-memory, training-only budget projections and their limitations.
+```bash
+python -m unittest discover -s semantic_consolidation/tests
+```
 
-On 2026-10-13, 13 new objective tests and 18 unchanged legacy objective tests
-passed in a separate CPU-only process on remote host `480cfb8aed52`, using
-`/opt/tf220/bin/python`. There were 31 passes, no failures and no skips. Checks
-cover independent analytic/numeric loss values, finite-difference gradients,
-graph/eager objective agreement, target-stop ownership and preservation of the
-legacy losses. The remote log is
-`/tmp/tmcl_revision_20261013/.tmp/objective-tests.log`.
-
-That earlier run predates the SI, optimizer, head-state, sampling and readout
-extensions. The subsequent pre-graph qualification on 2026-10-13 passed **124 tests
-in 91.287 seconds**, with zero failures, errors or skips. It ran on remote host
-`df84424aab32`, A100 80 GB UUID
-`GPU-daa7d297-ec68-bbe6-2b2f-6ad86f43e89c`, in the isolated
-`/workspace/tmcl_revision_20261013b` checkout using `/opt/tf220/bin/python`,
-TensorFlow 2.20.0, Keras 3.11.2 and NumPy 2.1.2. The environment's `pip check`
-also passed. This is a targeted semantic qualification, not the full
-repository test suite.
-
-The initial 124-case attempt passed 123 tests and failed one exact resumed-state
-comparison by approximately `1.8e-12`. The successful rerun enabled the
-project's existing `deterministic_ops=True` setting; it did not relax the
-comparison tolerance. The tiny native fixture also explicitly uses
-`ln_no_adaptation=True` and `clf_ln_no_adaptation=True`, matching the stated
-recipe. Exact checkpoint continuation is established for that deterministic
-fixture/environment, not promised for nondeterministic kernels or arbitrary
-devices. Historical failures and their tested source remain preserved in the
-[validation record](../experiments/paper_replication_diagnostics/validation_20261013/README.md).
-
-That pre-graph qualification passed source contracts across all 63 semantic Python
-files: 90 classes, 747 functions and 923 branches. Its result receipt was
-written at `2026-10-13T02:43:10.406067+00:00`; the exact command and log paths
-are in the validation record. Its source and logs are preserved in the
-downloaded `qualification_20261013b.tar.gz`; this archive predates the graph
-optimization and does not establish its 127-test result. No completed
-full-run duration, GPU concurrency capacity, benchmark accuracy or retention
-gain is claimed here. The protocol's measured cost/duration gate still precedes
-renting further GPUs or launching a full campaign.
+The tests cover objective equations, internal modulation placement, frozen
+state, gradient clipping, parameter decay, augmentation, optimizer clocks,
+frozen-feature evaluation and completed-session recovery. Small synthetic
+fixtures verify implementation behavior; benchmark comparisons additionally
+require fixed data splits, class order, labelled subsets, seeds, architecture,
+readout vocabulary and phase budgets.

@@ -19,7 +19,7 @@ import numpy as np
 from collections.abc import Callable, Mapping, Sequence
 
 from .config import Config, normalize_training_task, resolve_continual_schedule
-from .hpo_process import dataset_load_lock
+from .hpo.hpo_process import dataset_load_lock
 
 
 DatasetArrays = tuple[
@@ -1257,6 +1257,10 @@ def _resolve_dataset_options(
             "Diffusion datasets require preprocess=None; set the wrapper "
             "preprocess_type to select image conversion."
         )
+
+    # Diffusion conditioning and sparse classifier losses consume integer class IDs.
+    if model_name in _DIFFUSION_MODELS and onehot_labels:
+        raise ValueError("Diffusion datasets require sparse integer labels; set onehot_labels=False.")
 
     # Match an unspecified VAE input space to its effective output activation.
     if preprocess is None and model_name in {

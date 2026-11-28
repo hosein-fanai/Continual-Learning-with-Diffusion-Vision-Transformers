@@ -3,7 +3,7 @@
 Reference: https://arxiv.org/html/2505.14125v3#A1. Acquisition uses only
 horizontal flips. Consolidation uses four independently sampled RGB views by
 default; solarization is eligible on views 2, 4, ... (paper's one-based view
-numbering). Operations run in pixel space before any diffusion corruption;
+numbering). Operations run in pixel space on clean current-session images;
 inputs use NHWC model coordinates and are validated/cast to float32 in [-1, 1].
 Acquisition returns float32; consolidation restores the wrapper's configured
 model coordinates and variable dtype through its public preprocessing API.
@@ -564,13 +564,13 @@ def _consolidation_view(
 
 
 def acquisition_augmentation(images: tf.Tensor, seed: int | tf.Tensor) -> tf.Tensor:
-    """Apply independent horizontal flips before acquisition diffusion noise.
+    """Apply independent horizontal flips to clean acquisition images.
 
     Each row is flipped with probability 0.5 using a stateless stream derived
     from the explicit seed. Inputs are checked and cast to float32 first;
     the same images and seed reproduce the same result without advancing
-    global RNG state. No crop, intensity transform, or diffusion noise is
-    applied, and this helper does not call a wrapper preprocessing API.
+    global RNG state. Geometry and pixel values are preserved apart from
+    horizontal reversal; the input already uses model coordinates.
 
     Args:
         images (tf.Tensor): Numeric clean RGB images [N,H,W,3] in [-1,1].
@@ -600,7 +600,7 @@ def consolidation_views(
     images: tf.Tensor, wrapper: object, seed: int | tf.Tensor, num_views: int = 4, 
     image_size: int | None = 32
 ) -> tuple[tf.Tensor, ...]:
-    """Generate independent consolidation views before diffusion corruption.
+    """Generate independent TMCL views from clean current-session images.
 
     Each view applies a random resized crop (area scale [0.08,1], aspect ratio
     [3/4,4/3], corner-aligned bicubic resize), color jitter with probability

@@ -691,13 +691,13 @@ class ContinualIntegrationTests(unittest.TestCase):
         )
 
     def test_replay_cache_requires_identical_learned_generator(self) -> None:
-        """Reuse identical replay sources and reject changed pre-replay training.
+        """Authenticate the learned generator and effective sampling batch size.
 
         Args:
             None. The unittest instance owns the fixtures used by this case.
 
         Returns:
-            None: Matching runs read the pool without sampling; changed weights miss it.
+            None: Equivalent runs read the pool, and changed weights or batches miss it.
         """
 
         with tempfile.TemporaryDirectory() as directory:
@@ -729,12 +729,17 @@ class ContinualIntegrationTests(unittest.TestCase):
             )):
                 cached = _run_continual_tasks(
                     generative_model=reader, replay_cache_mode="read", 
-                    epochs=1, **arguments
+                    replay_generation_batch_size=4, epochs=1, **arguments
                 )
             self.assertEqual(
                 generated["task_resource_metrics"][1]["replay"]["cache_path"], 
                 cached["task_resource_metrics"][1]["replay"]["cache_path"]
             )
+            with self.assertRaises(FileNotFoundError):
+                _run_continual_tasks(
+                    generative_model=self._generator(), replay_cache_mode="read", 
+                    replay_generation_batch_size=1, epochs=1, **arguments
+                )
             with self.assertRaises(FileNotFoundError):
                 _run_continual_tasks(
                     generative_model=self._generator(), replay_cache_mode="read", 

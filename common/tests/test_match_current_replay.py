@@ -11,7 +11,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config, load_config, save_config
-from common.learner import _matched_current_class_count, _run_continual_tasks
+from common.learner import _matched_current_class_count, _run_continual_tasks, continually_learn
 from common.runtime import configure_runtime
 from common.tests import test_continual_integration as fixtures
 
@@ -31,10 +31,10 @@ class MatchCurrentReplayTests(unittest.TestCase):
         del kwargs
         labels = np.concatenate([np.full(6 - 2 * int(label), label, dtype="int32")
                                  for label in indices])
-        images = np.broadcast_to((.1 + labels * .2)[:, None, None, None], 
+        images = np.broadcast_to((32 + labels * 64)[:, None, None, None], 
                                  (len(labels), 2, 2, 1)).astype("float32").copy()
         validation_labels = np.asarray(indices, dtype="int32")
-        validation = np.broadcast_to((.15 + validation_labels * .2)[:, None, None, None], 
+        validation = np.broadcast_to((48 + validation_labels * 64)[:, None, None, None], 
                                      (len(indices), 2, 2, 1)).astype("float32").copy()
         return images, labels, validation, validation_labels, validation.copy(), validation_labels.copy()
 
@@ -45,7 +45,7 @@ class MatchCurrentReplayTests(unittest.TestCase):
         return {
             "class_num": 3, "task_size": 1, 
             "load_dataset_fn": MatchCurrentReplayTests._loader, 
-            "load_dataset_fn_kwargs": {"preprocess": "fixed-min-max", "onehot_labels": False}, 
+            "load_dataset_fn_kwargs": {"preprocess": None, "onehot_labels": False}, 
             "tuned_model_path": str(template), 
             "compile_args": {"optimizer": tf.keras.optimizers.Adam(.01), 
                              "loss": "sparse_categorical_crossentropy", "metrics": ["accuracy"]}, 
@@ -60,7 +60,9 @@ class MatchCurrentReplayTests(unittest.TestCase):
     def test_policy_roundtrips_without_explicit_budgets(self) -> None:
         """Preserve dynamic budgeting in both supported YAML forms."""
 
+        self.assertIsNone(Config().continually_learn.replay_generation_batch_size)
         config = Config(continually_learn={"replay_budget_mode": "match_current", 
+                                          "replay_generation_batch_size": 7, 
                                           "replay_old_examples": None, 
                                           "replay_current_examples": None})
         with tempfile.TemporaryDirectory() as directory:
@@ -110,8 +112,12 @@ class MatchCurrentReplayTests(unittest.TestCase):
             arguments.update(save_task_checkpoints=True, checkpoint_dir=str(root / "checkpoints"), 
                              deterministic_ops=True)
             full = _run_continual_tasks(**arguments)
+            checkpoint = str(root / "checkpoints" / "task-0000")
+            with self.assertRaisesRegex(ValueError, "Run fingerprint differs"):
+                _run_continual_tasks(resume_from=checkpoint, replay_generation_batch_size=3, 
+                                     deterministic_ops=True, **self._arguments(template))
             resumed_arguments = self._arguments(template)
-            resumed_arguments.update(resume_from=str(root / "checkpoints" / "task-0000"), 
+            resumed_arguments.update(resume_from=checkpoint, replay_generation_batch_size=5, 
                                      deterministic_ops=True)
             resumed = _run_continual_tasks(**resumed_arguments)
         expected = [{"0": 6}, {"0": 4, "1": 4}, {"0": 2, "1": 2, "2": 2}]
@@ -129,19 +135,27 @@ class MatchCurrentReplayTests(unittest.TestCase):
             np.testing.assert_allclose(expected_weights, actual_weights, rtol=0, atol=0)
 
     def test_uniform_selection_preserves_quotas_from_expanded_candidates(self) -> None:
-        """Retain equal class counts when a larger generated pool is subsampled."""
+        """Preserve replay quotas and training batches across generation batch sizes."""
 
         with tempfile.TemporaryDirectory() as directory:
             template = Path(directory) / "classifier.h5"
             fixtures.ContinualIntegrationTests._template(template)
-            arguments = self._arguments(template)
-            arguments.update(replay_selection="uniform", replay_candidate_multiplier=3)
-            result = _run_continual_tasks(**arguments)
-        resources = result["task_resource_metrics"]
-        self.assertEqual([row["replay"]["candidate_count"] for row in resources], [0, 12, 12])
-        self.assertEqual([row["replay"]["selected_count"] for row in resources], [0, 4, 4])
-        self.assertEqual([row["training_class_counts"] for row in resources], 
-                         [{"0": 6}, {"0": 4, "1": 4}, {"0": 2, "1": 2, "2": 2}])
+            for generation_batch_size, expected_chunks in ((None, [5, 5, 2]), (7, [7, 5])):
+                with self.subTest(generation_batch_size=generation_batch_size):
+                    arguments = self._arguments(template)
+                    arguments.update(replay_generation_batch_size=generation_batch_size, 
+                                     replay_selection="uniform", replay_candidate_multiplier=3)
+                    generator = arguments["generative_model"]
+                    with patch.object(generator, "sample", wraps=generator.sample) as sample:
+                        result = continually_learn(**arguments)
+                    chunk_sizes = [len(call.kwargs["labels"]) for call in sample.call_args_list]
+                    self.assertEqual(chunk_sizes, expected_chunks * 2)
+                    resources = result["task_resource_metrics"]
+                    self.assertEqual([row["replay"]["candidate_count"] for row in resources], [0, 12, 12])
+                    self.assertEqual([row["replay"]["selected_count"] for row in resources], [0, 4, 4])
+                    self.assertEqual([row["training_class_counts"] for row in resources], 
+                                     [{"0": 6}, {"0": 4, "1": 4}, {"0": 2, "1": 2, "2": 2}])
+                    self.assertEqual([row["optimizer_updates"]["replay_optimizer"] for row in resources], [2, 2, 2])
 
     def test_unbalanced_future_task_fails_before_any_fit(self) -> None:
         """Validate later current pools before starting an otherwise balanced first task."""

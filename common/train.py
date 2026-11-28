@@ -794,8 +794,8 @@ def _fit_with_callback_cleanup(
             failures are exception notes; other fitting exceptions propagate normally.
     """
 
-    from common.callbacks.hpo_guard import TrainingDiverged
-    from common.hpo_pruning import TrialPerformancePruned
+    from common.hpo.callbacks.hpo_guard import TrainingDiverged
+    from common.hpo.hpo_pruning import TrialPerformancePruned
 
 
     phase_groups = [(key, fit_kwargs[key]) for key in ("gen_kwargs", "clf_kwargs")
@@ -1225,7 +1225,7 @@ def train_model(
 
     # HPO divergence detection is separate from finite trial ranking.
     if hpo.get("prune_nonfinite_losses", False) and not is_continual:
-        from common.callbacks.hpo_guard import NonFiniteLossGuard
+        from common.hpo.callbacks.hpo_guard import NonFiniteLossGuard
 
 
         callbacks_list.append(NonFiniteLossGuard(
@@ -1315,7 +1315,7 @@ def train_model(
 
     # Report after logging and consume the runtime-only channel before saving configs.
     if hpo.get("pruning_exchange") is not None:
-        from common.callbacks.hpo_pruning import EpochPruningCallback
+        from common.hpo.callbacks.hpo_pruning import EpochPruningCallback
 
 
         callbacks_list.append(EpochPruningCallback(
@@ -1433,6 +1433,9 @@ def train_model(
             model["classifier"].save(template_path)
 
         continual_kwargs = deepcopy(continual_kwargs)
+        # The task loop runs optional TMCL phases before evaluation and checkpointing.
+        if config is not None and config.semantic_consolidation.enabled:
+            continual_kwargs["semantic_consolidation"] = asdict(config.semantic_consolidation)
         # main resolves serialized artifacts before constructing the student bundle.
         continual_kwargs.pop("specialist_teacher_descriptors", None)
         # Explicit HPO cohorts remain paired when confirmation model seeds differ.
@@ -2775,6 +2778,15 @@ def main(
     if config is not None:
         config.training.task = normalize_training_task(config.training.task)
         config.dataset.__post_init__()
+        # Semantic experiments validate their distinct training contract before loading data.
+        if config.semantic_consolidation.enabled:
+            from semantic_consolidation.experiment import run_experiment, validate_experiment_config
+
+
+            validate_experiment_config(config)
+            # Standalone TMCL owns representation fitting and separate frozen readouts.
+            if config.semantic_consolidation.method == "standalone":
+                return run_experiment(config)
     # Canonicalize direct task selection before dataset/model side effects.
     else:
         kwargs["task"] = normalize_training_task(kwargs.get("task", "legacy"))
@@ -2894,7 +2906,10 @@ def main(
     }
 
 
-# Run this module's executable self-test entry point when invoked directly.
+# Both command-line entry points consume the same YAML path and explicit training switch.
 if __name__ == "__main__":
-    config = load_config()
-    main(config)
+    import runpy
+    from pathlib import Path
+
+
+    runpy.run_path(str(Path(__file__).resolve().parents[1] / "__main__.py"), run_name="__main__")

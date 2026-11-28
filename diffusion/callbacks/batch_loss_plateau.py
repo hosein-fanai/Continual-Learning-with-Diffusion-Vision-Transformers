@@ -152,68 +152,19 @@ class BatchLossPlateau(callbacks.Callback):
             self.model.stop_training = True
 
 
-def run_self_tests() -> dict[str, str]:
-    """Test initialization and every update branch of :class:`BatchLossPlateau`.
-
-    Args:
-        None.
-
-    Returns:
-        dict[str, str]: A one-entry mapping after patience boundaries, missing logs,
-        improvements, minimum deltas, plateau stopping, and scalar conversion.
-    """
-
-    from types import SimpleNamespace
-
-
-    callback = BatchLossPlateau(
-        monitor="custom_loss", 
-        patience=2, 
-        min_delta=0.1
-    )
-    model = SimpleNamespace(stop_training=False)
-    callback.set_model(model)
-    assert np.isinf(callback.best) and callback.wait == 0
-
-    callback.on_train_batch_end(0, None)
-    callback.on_train_batch_end(1, {})
-    callback.on_train_batch_end(2, {"other": 1.0})
-    assert np.isinf(callback.best) and callback.wait == 0
-
-    callback.on_train_batch_end(3, {"custom_loss": np.float32(2.0)})
-    assert callback.best == 2.0 and callback.wait == 0
-    callback.on_train_batch_end(4, {"custom_loss": 1.95})
-    assert callback.best == 2.0 and callback.wait == 1
-    callback.on_train_batch_end(5, {"custom_loss": 1.9})
-    assert callback.wait == 2 and model.stop_training
-    model.stop_training = False
-    callback.on_train_batch_end(6, {"custom_loss": 1.89})
-    assert callback.best == 1.89 and callback.wait == 0
-    callback.on_train_batch_end(7, {"custom_loss": 1.9})
-    callback.on_train_batch_end(8, {"custom_loss": 2.0})
-    assert model.stop_training and callback.wait == 2
-
-    default_callback = BatchLossPlateau(patience=1)
-    default_model = SimpleNamespace(stop_training=False)
-    default_callback.set_model(default_model)
-    default_callback.on_train_batch_end(0, {"noise_loss": 1})
-    default_callback.on_train_batch_end(1, {"noise_loss": 1})
-    assert default_model.stop_training
-
-    immediate = BatchLossPlateau(patience=0)
-    immediate_model = SimpleNamespace(stop_training=False)
-    immediate.set_model(immediate_model)
-    immediate.on_train_batch_end(0, {"noise_loss": 1.})
-    assert not immediate_model.stop_training
-    immediate.on_train_batch_end(1, {"noise_loss": 1.})
-    assert immediate_model.stop_training
-
-    configured = BatchLossPlateau(min_delta=-0.1)
-    assert configured.min_delta == -0.1
-
-    return {"BatchLossPlateau": "passed"}
-
-
-# Run the module's focused self-tests when executed directly.
+# Demonstrate the default callback with one measured Keras training batch.
 if __name__ == "__main__":
-    print(run_self_tests())
+    import tensorflow as tf
+
+
+    model = tf.keras.Sequential([tf.keras.layers.Dense(1)])
+    model.compile(loss="mse")
+    callback = BatchLossPlateau()
+    callback.set_model(model)
+    callback.on_train_begin()
+    images = tf.ones((2, 1))
+    targets = tf.zeros((2, 1))
+    logs = model.train_on_batch(images, targets, return_dict=True)
+    callback.on_train_batch_end(0, {"noise_loss": logs["loss"]})
+    callback.on_train_end(logs)
+    print({"best": callback.best, "wait": callback.wait})

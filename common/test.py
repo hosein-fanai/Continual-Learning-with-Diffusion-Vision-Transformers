@@ -1,5 +1,5 @@
 
-"""Repository self-test registry and Python source contract inspection.
+"""Run repository test directories, class coverage checks and source contracts.
 
 The static API parses Git-tracked and non-ignored Python sources, checks
 module/class/function documentation, function annotations, and ordered placement
@@ -13,21 +13,32 @@ cells are outside this check. No TensorFlow imports are needed for static use.
 
 run_project_self_tests additionally imports every module in
 PROJECT_SELF_TEST_CLASSES, verifies exact locally defined class coverage, and
-runs its embedded tests. The registry maps module-name strings to tuples of
+runs its registered tests. Diffusion suites live separately in diffusion.tests;
+other registered suites retain their existing locations. The class registry maps module-name strings to tuples of
 class-name strings; importing this file defines it without running tests.
 Run ``python common/test.py`` or ``python -m common.test`` from the checkout root.
-Direct execution runs the full suite, mutating random seeds and Keras state.
+Direct execution audits sources and registered classes, runs embedded suites,
+then runs every maintained tests directory in its own process. Git's inventory
+includes tracked and nonignored Python files. Explicit module loading supports
+namespace packages; imported TestCase fixtures are not collected a second time.
+Registered suites discovered in tests directories run there exactly once.
+Use --list to inspect discovery without importing TensorFlow, --tests-only to
+omit source/registry phases, and --directory to select a focused directory.
 The public functions return coverage/result dictionaries or raise aggregated
 assertion failures; verbose=True prints progress during runtime self-tests.
 """
 
 import ast
+import importlib
 import io
 import subprocess
+import sys
 import tokenize
+import unittest
 
 from bisect import bisect_left
 from pathlib import Path
+from types import ModuleType
 
 
 def _project_python_files() -> tuple[Path, ...]:
@@ -773,17 +784,24 @@ PROJECT_SELF_TEST_CLASSES = {
     "diffusion.models.wrapper.diffusion_model": tuple(["DiffusionModel"]), 
     "diffusion.schedulers": ("ScheduleKind", "ScheduleConfig") 
 }
-"""Classes still covered by embedded model and layer self-tests."""
+"""Production classes covered by the registered model and layer self-tests."""
+
+PROJECT_SELF_TEST_MODULES = {
+    module_name: "diffusion.tests.test_" + module_name.removeprefix("diffusion.").replace(".", "_")
+    if module_name.startswith("diffusion.") else module_name
+    for module_name in PROJECT_SELF_TEST_CLASSES
+}
+"""Suite locations, independent of the production modules whose classes are audited."""
 
 
-def run_project_self_tests(
-    exclude_paths: tuple[str, ...] = (), 
+def _run_registered_self_tests(
+    deferred_modules: tuple[str, ...] = (), 
     verbose: bool = True
 ) -> dict[str, dict[str, str]]:
     """Run and coverage-audit every class self-test in the repository.
 
-    Each registered module is imported and its ``run_self_tests`` function is
-    called in-process.  Before accepting a result, this utility discovers the
+    Each registered production module and its test module are imported; the
+    latter's ``run_self_tests`` function is called in-process. Before accepting a result, this utility discovers the
     classes whose ``__module__`` matches that module and compares them with the
     fixed registry.  It then requires the self-test result to contain exactly
     those class names and the value ``"passed"`` for each one.  Consequently a
@@ -796,9 +814,9 @@ def run_project_self_tests(
     each module to keep the full suite deterministic and memory-efficient.
 
     Args:
-        exclude_paths (tuple[str, ...]): Repository-relative paths omitted only
-            from the static source assessment. Defaults to no exclusions; every
-            registered runtime class is tested regardless of these paths.
+        deferred_modules (tuple[str, ...]): Test modules scheduled for unittest
+            execution in another phase. Their production classes and test callable
+            are audited here, without executing their regression bodies twice.
         verbose (bool): Print one PASS/FAIL line per module and a final class
             count.  ``False`` suppresses progress output but does not suppress
             exceptions.
@@ -832,7 +850,6 @@ def run_project_self_tests(
     import traceback
 
 
-    static_counts = assert_static_contracts(exclude_paths=exclude_paths)
     results = {}
     failures = {}
     started = time.perf_counter()
@@ -859,12 +876,21 @@ def run_project_self_tests(
                 f"{sorted(defined_names)}, expected={sorted(expected_names)}"
             )
 
-            runner = getattr(module, "run_self_tests", None)
-            assert callable(runner), f"{module_name} has no callable run_self_tests"
+            suite_name = PROJECT_SELF_TEST_MODULES[module_name]
+            suite_module = importlib.import_module(suite_name)
+            runner = getattr(suite_module, "run_self_tests", None)
+            assert callable(runner), f"{suite_name} has no callable run_self_tests"
+
+            # Dedicated unittest suites execute in their directory's isolated process.
+            if suite_name in deferred_modules:
+                # Distinguish coverage validation from a completed regression run.
+                if verbose:
+                    print(f"[AUDIT] {module_name}: class coverage verified; tests in {suite_name}")
+                continue
 
             module_result = runner()
             assert isinstance(module_result, dict), (
-                f"{module_name}.run_self_tests() returned "
+                f"{suite_name}.run_self_tests() returned "
                 f"{type(module_result).__name__}, not dict"
             )
             assert set(module_result) == expected_names, (
@@ -913,7 +939,8 @@ def run_project_self_tests(
 
     tested_classes = sum(len(module_result) for module_result in results.values())
     expected_classes = sum(
-        len(class_names) for class_names in PROJECT_SELF_TEST_CLASSES.values()
+        len(class_names) for module_name, class_names in PROJECT_SELF_TEST_CLASSES.items()
+        if PROJECT_SELF_TEST_MODULES[module_name] not in deferred_modules
     )
     assert tested_classes == expected_classes
 
@@ -922,20 +949,258 @@ def run_project_self_tests(
         elapsed = time.perf_counter() - started
         print(
             f"[PASS] Project self-tests: {tested_classes} classes across "
-            f"{len(results)} modules and {static_counts['files']} statically "
-            f"audited files in {elapsed:.3f}s; all enforced checks passed."
+            f"{len(results)} executed modules in {elapsed:.3f}s; "
+            "registered class coverage verified."
         )
 
     return results
 
 
-# Run the complete project test registry when invoked directly.
-if __name__ == "__main__":
+def run_project_self_tests(
+    exclude_paths: tuple[str, ...] = (), 
+    verbose: bool = True
+) -> dict[str, dict[str, str]]:
+    """Retain the source audit and complete registered self-test API.
+
+    Args:
+        exclude_paths (tuple[str, ...]): Paths omitted from static assessment only.
+        verbose (bool): Print registry progress and source counts.
+
+    Returns:
+        dict[str, dict[str, str]]: Exact class-result mappings for every registry entry.
+
+    Raises:
+        AssertionError: Static contracts, registry coverage or a regression fails.
+    """
+
+    static_counts = assert_static_contracts(exclude_paths=exclude_paths)
+    results = _run_registered_self_tests(verbose=verbose)
+    # Keep the legacy callable's source-audit result visible when requested.
+    if verbose:
+        print(f"[PASS] Source contracts: {static_counts['files']} files")
+    return results
+
+
+def discover_test_directories() -> dict[str, tuple[str, ...]]:
+    """Map maintained tests directories to distinct qualified Python test modules.
+
+    Git inventory includes unstaged new files and omits deleted paths. Each
+    test*.py file belongs to its nearest tests ancestor, so nested test directories
+    cannot cause duplicate execution. Package initializer files are not required.
+
+    Returns:
+        dict[str, tuple[str, ...]]: Sorted repository-relative directory/module map.
+
+    Raises:
+        ValueError: A selected test file cannot be imported by its qualified name.
+        subprocess.CalledProcessError: Git cannot enumerate the source inventory.
+    """
+
+    root = Path(__file__).resolve().parents[1]
+    directories: dict[str, set[str]] = {}
+    for path in _project_python_files():
+        relative = path.relative_to(root)
+        # Match unittest's default filename convention only beneath a tests directory.
+        if "tests" not in relative.parts[:-1] or not path.match("test*.py"):
+            continue
+        module_parts = relative.with_suffix("").parts
+        # Report unimportable test paths rather than silently omitting their tests.
+        if not all(part.isidentifier() for part in module_parts):
+            raise ValueError(f"Test module path is not importable: {relative.as_posix()}")
+        index = max(index for index, part in enumerate(relative.parts[:-1]) if part == "tests")
+        directory = Path(*relative.parts[:index + 1]).as_posix()
+        directories.setdefault(directory, set()).add(".".join(module_parts))
+    return {directory: tuple(sorted(modules)) for directory, modules in sorted(directories.items())}
+
+
+def _test_cases(suite: unittest.TestSuite) -> list[unittest.TestCase]:
+    """Flatten standard unittest suites while retaining each executable test case.
+
+    Args:
+        suite (unittest.TestSuite): Loaded nested suites and cases.
+
+    Returns:
+        list[unittest.TestCase]: Cases in the loader's execution order.
+    """
+
+    cases = []
+    for item in suite:
+        # Standard unittest discovery nests suites by module and class.
+        if isinstance(item, unittest.TestSuite):
+            cases.extend(_test_cases(item))
+        # Leaf cases include import-error placeholders, which must execute and fail.
+        else:
+            cases.append(item)
+    return cases
+
+
+class ProjectTestLoader(unittest.TestLoader):
+    """Collect locally defined test classes while supporting unittest load_tests hooks."""
+
+    def loadTestsFromModule(
+        self, 
+        module: ModuleType, 
+        pattern: str | None = None
+    ) -> unittest.TestSuite:
+        """Preserve standard loading without rerunning imported fixture classes.
+
+        Args:
+            module (ModuleType): Imported test module.
+            pattern (str | None): Optional pattern forwarded to unittest hooks.
+
+        Returns:
+            unittest.TestSuite: Locally owned cases or the explicit hook's suite.
+        """
+
+        suite = super().loadTestsFromModule(module, pattern=pattern)
+        # An explicit hook owns its collection policy and its error placeholders.
+        if getattr(module, "load_tests", None) is not None:
+            return suite
+        return unittest.TestSuite(
+            case for case in _test_cases(suite)
+            if type(case).__module__ == module.__name__
+        )
+
+
+class TestImportFailure(unittest.TestCase):
+    """Represent an import or collection exception as an executable unittest error."""
+
+    def __init__(self, module_name: str, error: BaseException) -> None:
+        """Retain the failed module identity and original exception traceback."""
+
+        super().__init__()
+        self.module_name = module_name
+        self.error = error
+
+    def id(self) -> str:
+        """Return a unique qualified identity even for same-named failing modules."""
+
+        return self.module_name + ".import"
+
+    def runTest(self) -> None:
+        """Report the saved error without preventing another module from loading."""
+
+        raise self.error
+
+
+def run_test_directory(directory: str, verbose: bool = True) -> unittest.TestResult:
+    """Run one discovered directory, including namespace-package tests and import errors.
+
+    Args:
+        directory (str): Repository-relative path reported by discovery.
+        verbose (bool): Print individual test names as well as the unittest summary.
+
+    Returns:
+        unittest.TestResult: Actual run, failure, error and skip counts.
+
+    Raises:
+        ValueError: The directory is unknown or contains no executable tests.
+    """
+
+    directory = Path(directory).as_posix()
+    modules = discover_test_directories().get(directory)
+    # Reject misspelled selections before reporting an empty successful run.
+    if modules is None:
+        raise ValueError(f"Unknown tests directory: {directory}")
+    loader = ProjectTestLoader()
+    unique = {}
+    for module_name in modules:
+        try:
+            module = importlib.import_module(module_name)
+            loaded = loader.loadTestsFromModule(module)
+            cases = _test_cases(loaded)
+            # A missing wrapper must fail even when other modules contain valid tests.
+            if not cases:
+                raise ValueError(f"No executable tests collected from {module_name}")
+        except (Exception, SystemExit) as error:
+            cases = [TestImportFailure(module_name, error)]
+        unique.update({case.id(): case for case in cases})
+    # A file named test*.py without any collected case is not a passing suite.
+    if not unique:
+        raise ValueError(f"No executable tests collected from {directory}")
+    return unittest.TextTestRunner(
+        stream=sys.stdout, verbosity=2 if verbose else 1
+    ).run(unittest.TestSuite(unique.values()))
+
+
+def run_all_tests(
+    test_directories: tuple[str, ...] = (), 
+    exclude_paths: tuple[str, ...] = (), 
+    checks: bool = True, 
+    verbose: bool = True
+) -> dict[str, int]:
+    """Run checks and selected test directories in independent sequential processes.
+
+    Args:
+        test_directories (tuple[str, ...]): Relative directories; empty selects all.
+        exclude_paths (tuple[str, ...]): Static assessment exclusions only.
+        checks (bool): Include source contracts and registered-class/embedded checks.
+        verbose (bool): Print phase starts and the complete exit-status summary.
+
+    Returns:
+        dict[str, int]: Ordered phase exit codes, including unsuccessful phases.
+
+    Raises:
+        ValueError: A requested directory is absent from maintained sources.
+        RuntimeError: Python assertions are disabled.
+    """
+
+    # Existing regression assertions must remain active in the parent and workers.
+    if sys.flags.optimize:
+        raise RuntimeError("Run repository tests without Python -O or -OO.")
+    inventory = discover_test_directories()
+    selected = sorted(set(Path(path).as_posix() for path in test_directories)) or list(inventory)
+    # A missing source inventory must not be mistaken for a passing test run.
+    if not selected:
+        raise ValueError("No maintained tests directories were discovered.")
+    unknown = set(selected).difference(inventory)
+    # A typo must fail before any costly test phase is launched.
+    if unknown:
+        raise ValueError(f"Unknown tests directories: {', '.join(sorted(unknown))}")
+    root = Path(__file__).resolve().parents[1]
+    entry = str(root / "common/test.py")
+    phases = {}
+    # Keep static exclusions independent from runtime test selection.
+    if checks:
+        exclusions = [argument for path in exclude_paths for argument in ("--exclude", path)]
+        phases["source-contracts"] = ["--_phase", "static", *exclusions]
+        phases["registered-classes"] = ["--_phase", "registry"]
+    phases.update({directory: ["--_directory", directory] for directory in selected})
+    results = {}
+    for phase, arguments in phases.items():
+        # Flush phase labels before the child writes its unittest report.
+        if verbose:
+            print(f"\n[RUN] {phase}", flush=True)
+        try:
+            result = subprocess.run([sys.executable, entry, *arguments], cwd=root, check=False)
+            results[phase] = result.returncode
+        except OSError as error:
+            results[phase] = 1
+            print(f"[ERROR] Could not launch {phase}: {error}", file=sys.stderr, flush=True)
+    # Report every result, including later phases that ran after a failure.
+    if verbose:
+        for phase, returncode in results.items():
+            status = "PASS" if returncode == 0 else "FAIL"
+            print(f"[{status}] {phase}: exit {returncode}", flush=True)
+    return results
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Dispatch repository-wide, focused, listing and isolated worker commands.
+
+    Args:
+        argv (list[str] | None): CLI arguments; None reads the process arguments.
+
+    Returns:
+        int: Zero only when all selected phases succeed.
+    """
+
     import argparse
-    import sys
 
 
     root = Path(__file__).resolve().parents[1]
+    # Direct script execution must not let common/random.py shadow stdlib random.
+    sys.path[:] = [path for path in sys.path if Path(path or ".").resolve() != root / "common"]
     # Direct script execution must expose sibling packages to the runtime registry.
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
@@ -943,7 +1208,42 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--exclude", action="append", default=[], metavar="RELATIVE_PATH", 
-        help="Omit this path from static assessment; runtime registry is unchanged."
+        help="Omit this path from static assessment only."
     )
-    arguments = parser.parse_args()
-    run_project_self_tests(exclude_paths=tuple(arguments.exclude))
+    parser.add_argument("--list", action="store_true", help="List tests directories and module counts without importing them.")
+    parser.add_argument("--tests-only", action="store_true", help="Run test directories without source/registry phases.")
+    parser.add_argument("--directory", action="append", default=[], help="Select a tests directory; repeat to select several.")
+    parser.add_argument("--_phase", choices=("static", "registry"), help=argparse.SUPPRESS)
+    parser.add_argument("--_directory", help=argparse.SUPPRESS)
+    arguments = parser.parse_args(argv)
+    # Optimization would silently remove assertions from the existing model suites.
+    if sys.flags.optimize:
+        parser.error("Run repository tests without Python -O or -OO.")
+    # Listing must stay lightweight and must not import scientific dependencies.
+    if arguments.list:
+        for directory, modules in discover_test_directories().items():
+            print(f"{directory}: {len(modules)} modules")
+        return 0
+    # Internal workers isolate source inspection from all model/runtime state.
+    if arguments._phase == "static":
+        print(assert_static_contracts(exclude_paths=tuple(arguments.exclude)))
+        return 0
+    # The registry audits external class ownership but their unittest phase executes them.
+    if arguments._phase == "registry":
+        modules = tuple(module for group in discover_test_directories().values() for module in group)
+        _run_registered_self_tests(deferred_modules=modules)
+        return 0
+    # Each directory worker reports unittest's real pass/fail/error/skip counts.
+    if arguments._directory:
+        return 0 if run_test_directory(arguments._directory).wasSuccessful() else 1
+    results = run_all_tests(
+        test_directories=tuple(arguments.directory), 
+        exclude_paths=tuple(arguments.exclude), 
+        checks=not arguments.tests_only
+    )
+    return int(any(returncode != 0 for returncode in results.values()))
+
+
+# Direct execution covers every maintained tests directory and the registry checks.
+if __name__ == "__main__":
+    raise SystemExit(main())

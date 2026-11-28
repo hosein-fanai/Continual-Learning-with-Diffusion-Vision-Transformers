@@ -26,6 +26,68 @@ from __future__ import annotations
 import tensorflow as tf
 
 
+def tmcl_weight_decay_exclusions(variables: list[tf.Variable], 
+                                 modules: list[tf.keras.layers.Layer]) -> list[tf.Variable]:
+    """Select normalization parameters and biases by their native Keras owners.
+
+    The official TMCL optimizer uses Lightly's ``get_weight_decay_parameters``
+    with ``decay_norm=False`` and ``decay_bias=False``. Its rule concerns layer
+    and parameter roles, not tensor rank: Keras attention biases and multi-axis
+    normalization scales can be matrices, while ordinary trainable vectors must
+    still receive decay. AdaLN conditioning projections remain ordinary Dense
+    parameters; only their biases, not their kernels, are excluded.
+
+    Args:
+        variables (list[tf.Variable]): The optimizer group's native variables.
+            The returned list preserves their order and removes shared identities.
+        modules (list[tf.keras.layers.Layer]): Built root layers containing every
+            group variable, including the backbone and relevant projector heads.
+            Descendants and normalization subclasses are inspected recursively.
+
+    Returns:
+        list[tf.Variable]: Exact identities to pass to the native optimizer's
+            ``exclude_from_weight_decay(var_list=...)`` before building it.
+
+    Raises:
+        ValueError: A group variable has no owner in the supplied roots.
+
+    Keras 3.11.2's layer traversal and direct-variable collections are used so
+    a normalization subclass does not accidentally exempt a child Dense kernel.
+    Reference: https://github.com/lightly-ai/lightly/blob/v1.5.13/lightly/models/utils.py
+    """
+
+    normalization_types = (
+        tf.keras.layers.BatchNormalization, tf.keras.layers.LayerNormalization, 
+        tf.keras.layers.GroupNormalization, tf.keras.layers.RMSNormalization
+    )
+    owned_ids = set()
+    excluded_ids = set()
+    visited = set()
+    for module in modules:
+        for layer in module._flatten_layers(include_self=True, recursive=True):
+            # Shared sublayers can occur under several backbone/head roots.
+            if id(layer) in visited:
+                continue
+            visited.add(id(layer))
+            normalization = isinstance(layer, normalization_types)
+            for variable in layer._trainable_variables:
+                owned_ids.add(id(variable))
+                parameter_name = getattr(variable, "path", variable.name).rsplit("/", 1)[-1].split(":", 1)[0]
+                # The reference recognizes names ending in bias, regardless of shape.
+                if normalization or parameter_name.endswith("bias"):
+                    excluded_ids.add(id(variable))
+    # Missing ownership could silently apply decay to an unrecognized normalizer.
+    if any(id(variable) not in owned_ids for variable in variables):
+        raise ValueError("Every TMCL optimizer variable must belong to the supplied Keras modules.")
+    result = []
+    for variable in variables:
+        # Preserve optimizer order while returning each shared exclusion only once.
+        if id(variable) in excluded_ids:
+            result.append(variable)
+            excluded_ids.remove(id(variable))
+    return result
+
+
 @tf.keras.utils.register_keras_serializable(package="SemanticConsolidation")
 class TMCLAdamW(tf.keras.optimizers.AdamW):
     """Apply AdamW with epsilon outside the bias-corrected second-moment root.

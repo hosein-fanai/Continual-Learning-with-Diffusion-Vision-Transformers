@@ -32,7 +32,8 @@ class StudyArtifactTests(unittest.TestCase):
 
         expected = source_fingerprint(self.root)
         for relative in ("gist_memory/local.py", "allocation_study/prepared/copy.py", 
-                         "common/tests/fixture.py", "common/test.py", "semantic_consolidation/prepared/copy.py"):
+                         "common/tests/fixture.py", "common/test.py", "semantic_consolidation/prepared/copy.py", 
+                         "semantic_consolidation/old/module.py"):
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("unrelated = 2\n", encoding="utf-8")

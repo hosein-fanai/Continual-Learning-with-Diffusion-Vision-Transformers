@@ -68,7 +68,7 @@ def build_notebook() -> object:
 # UNet denoiser HPO: economical search and seed confirmation
 
 The same resumable workflow as `DiT_Generation_HPO_Runner.ipynb`, using the
-repository's conditional convolutional **UNet** and shared `common.hpo` API.
+repository's conditional convolutional **UNet** and shared `common.hpo.hpo` API.
 Optimize **validation EMA noise MSE**, with TensorBoard, persistent Optuna storage,
 performance/OOM pruning, frozen finalists and paired fresh-seed confirmations.
 
@@ -129,8 +129,8 @@ its most recent snapshot; a same-container kernel restart retains local writes.
     reuse("remote-guard")
     code("settings", '''from copy import deepcopy
 
-from common.unet_hpo import SEARCH_SPACE_OVERRIDES as UNET_SEARCH_SPACE
-from common.unet_hpo_storage import prepare_storage
+from common.hpo.unet_hpo import SEARCH_SPACE_OVERRIDES as UNET_SEARCH_SPACE
+from common.hpo.unet_hpo_storage import prepare_storage
 
 
 DATASET = "CIFAR10"
@@ -265,7 +265,7 @@ For a cheaper first look, before first execution choose 6 total hours with a
 """)
     code("trial-table", '''import optuna
 
-from common.hpo_sqlite import database_path
+from common.hpo.hpo_sqlite import database_path
 
 
 database = database_path(plan["study_root"])
@@ -336,7 +336,7 @@ prevents completion, the summary marks that limitation explicitly. The recovery
 helper below only repairs authenticated orphan records after a stopped search;
 it refuses live workers and never restarts completed training.
 """)
-    code("freeze-finalists", '''from common.dit_hpo_recovery import recover_stopped_search
+    code("freeze-finalists", '''from common.hpo.dit_hpo_recovery import recover_stopped_search
 
 
 recovery = recover_stopped_search(plan)

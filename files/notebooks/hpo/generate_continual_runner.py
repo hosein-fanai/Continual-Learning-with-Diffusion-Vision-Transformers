@@ -86,15 +86,15 @@ os.environ.setdefault("KERAS_HOME", "/workspace/.keras")
 CHECKOUT_ROOT = Path("/workspace/dit_continual_twohost_20261011/checkout")
 CAMPAIGN_ROOT = Path("/workspace/dit_continual_twohost_20261011/campaign_three_seeds")
 # Only the isolated deployed checkout contains the matching cluster implementation.
-if not (CHECKOUT_ROOT / "common/dit_continual_cluster_runtime.py").is_file():
+if not (CHECKOUT_ROOT / "common/hpo/dit_continual_cluster_runtime.py").is_file():
     raise RuntimeError("The prepared two-container checkout is missing.")
 os.chdir(CHECKOUT_ROOT)
 # Keep the prepared source ahead of unrelated notebook checkouts.
 if str(CHECKOUT_ROOT) not in sys.path:
     sys.path.insert(0, str(CHECKOUT_ROOT))
 
-from common.dit_continual_candidates import CATALOG_EVIDENCE_NOTES, candidate_profile
-from common.dit_continual_cluster_runtime import (
+from common.hpo.dit_continual_candidates import CATALOG_EVIDENCE_NOTES, candidate_profile
+from common.hpo.dit_continual_cluster_runtime import (
     campaign_settings, prepare_cluster, launch_cluster, cluster_status
 )
 

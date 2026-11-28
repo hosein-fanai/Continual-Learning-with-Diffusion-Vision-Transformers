@@ -1,5 +1,9 @@
 # Training configurations
 
+For self-contained recipes covering generation, classifiers, continual replay,
+independent teacher roles, and selectable hybrid/standalone TMCL, see
+[Experiments from one YAML file](EXPERIMENTS.md).
+
 [`default.yaml`](default.yaml) in this directory is a current, CLI-loadable example whose mappings provide
 keyword overrides for the dataclasses in
 `common.config`. `load_config(path)` converts nested mappings into a `Config`
@@ -36,8 +40,11 @@ The top-level sections are:
   plotting switches.
 - `reporting`: history plots/CSV, final sample controls, and train/validation
   evaluation switches, including optional raw/EMA ensemble accuracy.
+- `semantic_consolidation`: optional TMCL phases, with `enabled: false` and
+  `method: hybrid` defaults. The alternative method is `standalone`; see the
+  [experiment guide](EXPERIMENTS.md#optional-semantic-consolidation).
 - `hpo`: resolved trial metadata and selected accuracy feedback signal,
-  normally written by `common.hpo`.
+  normally written by `common.hpo.hpo`.
 
 ```python
 from common.config import Config, load_config, save_config
@@ -191,8 +198,9 @@ schedules, and optimizers are constructed; mixed policies also use optimizer
 loss scaling. Directly supplied prebuilt repository models must already match
 the requested seed and dtype policy. Typed replay-model
 sections automatically use the
-selected dataset's padded dimensions. Fresh and restored continual diffusion
-constructors always receive raw `num_classes: null`; on restoration the wrapper
+selected dataset's padded dimensions. Ordinary fresh and restored continual diffusion
+constructors receive raw `num_classes: null` (enabled hybrid TMCL instead uses
+a fixed full-vocabulary backbone); on restoration the wrapper
 uses saved zero-based `seen_classes` to regrow the topology before loading weights.
 For a diffusion replay model, the same progressive training fields run one
 curriculum per continual task. A `DiffusionClassifierV2` applies the curriculum

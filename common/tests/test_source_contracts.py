@@ -500,7 +500,7 @@ class SourceContractTests(unittest.TestCase):
             None: All generated task/model pairs match the runtime search spaces.
         """
 
-        from common.hpo import SEARCH_SPACES
+        from common.hpo.hpo import SEARCH_SPACES
         from files.notebooks.hpo import generate_notebooks
 
 

@@ -16,14 +16,13 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config
-from common.gradients import apply_policy_gradients
 from common.model import get_model
 from common.runtime import derive_seed
 from semantic_consolidation.augmentation import acquisition_augmentation, consolidation_views
 from semantic_consolidation.tmcl_adapter import LayerModulationBank, TMCLDiTAdapter
 from semantic_consolidation.tmcl_config import TMCLSettings
 from semantic_consolidation.tmcl_phases import (
-    TMCLBatchNormalization, TMCLPhase, build_tmcl_heads, modulation_decay_vector
+    TMCLBatchNormalization, TMCLPhase, _clip_gradients, build_tmcl_heads, modulation_decay_vector
 )
 
 
@@ -255,8 +254,8 @@ class TMCLPhaseTests(unittest.TestCase):
         self.assertEqual(int(phase.gate_optimizers[3].iterations.numpy()), 1)
         self.assertEqual(int(phase.optimizer.iterations.numpy()), 0)
 
-    def test_mi_first_update_matches_same_forward_gradient_oracle(self) -> None:
-        """Delayed MI Adam starts at one and uses gradients from the pre-update forward."""
+    def test_mi_first_update_preserves_captured_gradients_and_independent_clock(self) -> None:
+        """Delayed MI Adam starts at one and applies the captured pre-update gradients."""
 
         pretrain = self._phase("pretrain", labels=None)
         representation_optimizer = tf.keras.optimizers.AdamW(learning_rate=0.01, weight_decay=0.0001)
@@ -270,28 +269,71 @@ class TMCLPhaseTests(unittest.TestCase):
         oracle_variables = [tf.Variable(variable.numpy()) for variable in mi_variables]
         oracle_optimizer = tf.keras.optimizers.AdamW(learning_rate=0.01, weight_decay=0.0001)
         captured: list[list[tf.Tensor]] = []
+        selected = phase._variables(None)
+        mi_ids = {id(variable) for variable in mi_variables}
 
-        def checked_update(tape: tf.GradientTape, optimizer: tf.keras.optimizers.Optimizer, 
-                           loss: tf.Tensor, variables: list[tf.Variable]) -> list[tuple[tf.Tensor, tf.Variable]]:
-            """Compare post-primary differentiation against gradients captured before any update."""
+        def checked_clip(gradients: list[tf.Tensor | tf.IndexedSlices | None], 
+                         max_norm: float | None) -> tuple[list[tf.Tensor | None], tf.Tensor]:
+            """Capture all groups at their shared forward state before any optimizer step."""
 
-            # Capture MI derivatives while every trainable still has its forward value.
-            if optimizer is representation_optimizer:
-                captured.append(tape.gradient(loss, mi_variables))
-            # The persistent tape must retain exactly those same recorded tensor values.
-            else:
-                actual = tape.gradient(loss, mi_variables)
-                for before, after in zip(captured[0], actual):
-                    np.testing.assert_array_equal(after.numpy(), before.numpy())
-            return apply_policy_gradients(tape, optimizer, loss, variables)
+            self.assertEqual(len(gradients), len(selected))
+            self.assertEqual(int(representation_optimizer.iterations.numpy()), 3)
+            self.assertEqual(int(phase.mi_optimizer.iterations.numpy()), 0)
+            clipped, norm = _clip_gradients(gradients, max_norm)
+            captured.append([value for value, variable in zip(clipped, selected) if id(variable) in mi_ids])
+            return clipped, norm
 
-        with patch("semantic_consolidation.tmcl_phases.apply_policy_gradients", side_effect=checked_update):
+        with patch("semantic_consolidation.tmcl_phases._clip_gradients", side_effect=checked_clip) as clip:
             phase.train_step(None)
+        clip.assert_called_once()
         oracle_optimizer.apply_gradients(list(zip(captured[0], oracle_variables)))
         self.assertEqual(int(representation_optimizer.iterations.numpy()), 4)
         self.assertEqual(int(phase.mi_optimizer.iterations.numpy()), 1)
         for expected, actual in zip(oracle_variables, mi_variables):
             np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+
+    def test_global_clip_combines_groups_and_sums_repeated_sparse_indices(self) -> None:
+        """A 3/4 gradient split shares one norm; duplicate embeddings sum before clipping."""
+
+        sparse = tf.IndexedSlices(tf.constant([[1.], [2.]]), tf.constant([0, 0]), tf.constant([2, 1]))
+        gradients, norm = _clip_gradients([sparse, None, tf.constant([4.])], 2.5)
+        self.assertEqual(float(norm.numpy()), 5.)
+        np.testing.assert_allclose(gradients[0].numpy(), [[1.5], [0.]], atol=5e-7)
+        np.testing.assert_allclose(gradients[2].numpy(), [2.], atol=5e-7)
+        self.assertIsNone(gradients[1])
+        self.assertLessEqual(float(tf.linalg.global_norm([gradients[0], gradients[2]]).numpy()), 2.5)
+        unchanged, _ = _clip_gradients([sparse, tf.constant([4.])], None)
+        np.testing.assert_array_equal(unchanged[0].numpy(), [[3.], [0.]])
+        np.testing.assert_array_equal(unchanged[1].numpy(), [4.])
+
+    def test_separate_optimizers_apply_one_combined_clipping_coefficient(self) -> None:
+        """Known 3/4 derivatives in backbone and MI groups must share the 5-norm."""
+
+        phase = self._phase("consolidation", labels=None, settings=replace(self.settings, gradient_clip_norm=2.5))
+        phase.mi_optimizer = tf.keras.optimizers.SGD(learning_rate=0.03)
+        variables = phase._variables(None)
+        mi_variable = phase._mi_variables()[0]
+        primary_variable = variables[0]
+        before = _values([primary_variable, mi_variable])
+        terms = iter([(primary_variable, 3.), (mi_variable, 4.)])
+
+        def analytic_loss(views: tuple[tf.Tensor, ...]) -> tf.Tensor:
+            """Record independently known linear derivatives on the real phase tape."""
+
+            variable, magnitude = next(terms)
+            return magnitude * tf.reshape(variable, [-1])[0]
+
+        with patch.object(phase, "_barlow", side_effect=analytic_loss) as objective:
+            phase.train_step(None)
+        self.assertEqual(objective.call_count, 2)
+        coefficient = 2.5 / (5. + 1e-6)
+        for old, variable, value in zip(before, [primary_variable, mi_variable], [3., 4.]):
+            expected = old.copy()
+            expected.flat[0] -= 0.03 * value * coefficient
+            np.testing.assert_allclose(variable.numpy(), expected, rtol=1e-6, atol=1e-7)
+        self.assertEqual(phase.trace[0]["gradient_norm_before_clip"], 5.)
+        self.assertEqual(int(phase.optimizer.iterations.numpy()), 1)
+        self.assertEqual(int(phase.mi_optimizer.iterations.numpy()), 1)
 
     def test_projector_bias_and_native_linear_initializer_match_reference_structure(self) -> None:
         """Lightly omits only pre-BN biases and initializes Linear using fan-in bounds."""

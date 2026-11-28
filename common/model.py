@@ -913,6 +913,11 @@ def get_model(
     )
     data_contract = _resolve_dataset_options(config, kwargs)
     runtime_seed = data_contract["seed"]
+    semantic_options = getattr(config, "semantic_consolidation", None)
+    hybrid_fixed_vocabulary = (
+        task == "continual" and bool(getattr(semantic_options, "enabled", False))
+        and getattr(semantic_options, "method", "hybrid") == "hybrid"
+    )
 
     # Configured factories own the policy. Internal direct calls preserve the
     # installed policy unless runtime controls were supplied explicitly.
@@ -1066,56 +1071,44 @@ def get_model(
         classifier_name = config.model.classifier_name
         classifier_kwargs = deepcopy(config.model.classifier_kwargs)
 
-        # Preserve compact legacy typed diffusion selection when name is omitted.
+        # An omitted family retains the legacy DiT choice without hiding explicit options.
         if config.model.name is None:
-            using_typed_model_config = True
-            # Select the legacy classifier-capable diffusion path.
-            if config.model.with_classifier:
-                model_name = "dit_classifier"
-                model_kwargs = config.model.dit_classifier.kwargs()
-                wrapper_name = "diffusion_classifier"
-                wrapper_kwargs = config.model.diffusion_classifier.kwargs()
-            # Select the legacy generator-only diffusion path.
-            else:
-                model_name = "diffusion_transformer"
-                model_kwargs = config.model.diffusion_transformer.kwargs()
-                wrapper_name = "diffusion_model"
-                wrapper_kwargs = config.model.diffusion_model.kwargs()
-        # Resolve an explicitly named configured model family.
+            model_name = "dit_classifier" if config.model.with_classifier else "diffusion_transformer"
+        # An explicit family takes precedence over the legacy classifier flag.
         else:
             model_name = str(config.model.name).lower()
-            wrapper_name = config.model.wrapper_name
-            # Give generic model options precedence when explicitly supplied.
-            if config.model.kwargs:
-                model_kwargs = deepcopy(config.model.kwargs)
-            # Otherwise obtain options from the matching typed model section.
-            else:
-                section_name = _MODEL_SECTION_NAMES.get(model_name)
-                using_typed_model_config = section_name is not None
-                # Read a recognized typed model section; classifier-only families use empty options.
-                model_kwargs = getattr(config.model, section_name).kwargs() \
-                    if section_name is not None else {}
+        wrapper_name = config.model.wrapper_name
+        # Give generic model options precedence when explicitly supplied.
+        if config.model.kwargs:
+            model_kwargs = deepcopy(config.model.kwargs)
+        # Otherwise obtain options from the matching typed model section.
+        else:
+            section_name = _MODEL_SECTION_NAMES.get(model_name)
+            using_typed_model_config = section_name is not None
+            # Read a recognized typed model section; classifier-only families use empty options.
+            model_kwargs = getattr(config.model, section_name).kwargs() \
+                if section_name is not None else {}
 
-            # Give generic wrapper options precedence when explicitly supplied.
-            if config.model.wrapper_kwargs:
-                wrapper_kwargs = deepcopy(config.model.wrapper_kwargs)
-            # Otherwise obtain options from the matching typed wrapper section.
-            else:
-                # Classifier networks default to classifier wrappers; generators use DiffusionModel.
-                default_wrapper_name = "diffusion_classifier" \
-                    if model_name in _DIFFUSION_CLASSIFIER_MODELS \
-                    else "diffusion_model"
-                # Resolve a wrapper section only for diffusion families.
-                wrapper_section_name = str(
-                    wrapper_name or default_wrapper_name
-                ).lower() if model_name in _DIFFUSION_MODELS else None
-                # Look up the selected wrapper section when its name exists.
-                wrapper_section = getattr(
-                    config.model, wrapper_section_name, None
-                ) if wrapper_section_name is not None else None
-                # Use typed wrapper arguments when available; otherwise retain empty defaults.
-                wrapper_kwargs = wrapper_section.kwargs() \
-                    if wrapper_section is not None else {}
+        # Give generic wrapper options precedence when explicitly supplied.
+        if config.model.wrapper_kwargs:
+            wrapper_kwargs = deepcopy(config.model.wrapper_kwargs)
+        # Otherwise obtain options from the matching typed wrapper section.
+        else:
+            # Classifier networks default to classifier wrappers; generators use DiffusionModel.
+            default_wrapper_name = "diffusion_classifier" \
+                if model_name in _DIFFUSION_CLASSIFIER_MODELS \
+                else "diffusion_model"
+            # Resolve a wrapper section only for diffusion families.
+            wrapper_section_name = str(
+                wrapper_name or default_wrapper_name
+            ).lower() if model_name in _DIFFUSION_MODELS else None
+            # Look up the selected wrapper section when its name exists.
+            wrapper_section = getattr(
+                config.model, wrapper_section_name, None
+            ) if wrapper_section_name is not None else None
+            # Use typed wrapper arguments when available; otherwise retain empty defaults.
+            wrapper_kwargs = wrapper_section.kwargs() \
+                if wrapper_section is not None else {}
 
     wrapper_name = None if wrapper_name is None else str(wrapper_name).lower()
     classifier_name = None if classifier_name is None else str(classifier_name).lower()
@@ -1393,14 +1386,13 @@ def get_model(
         continual_diffusion = str(task).lower() == "continual"
         saved_seen_classes = wrapper_kwargs.get("seen_classes") or {}
         restoring_dynamic_diffusion = bool(saved_seen_classes)
-        # Leave dynamic/restored class counts unresolved; use the dataset width for fixed heads.
+        dynamic_vocabulary = not hybrid_fixed_vocabulary and (
+            continual_diffusion or restoring_dynamic_diffusion
+            or (using_typed_model_config and selected_kwargs.get("num_classes") is None)
+        )
+        # Hybrid TMCL keeps one full scheduled vocabulary; ordinary continual heads remain dynamic.
         dataset_dimensions = {
-            "num_classes": (
-                None if continual_diffusion or restoring_dynamic_diffusion or (
-                    using_typed_model_config and
-                    selected_kwargs.get("num_classes") is None
-                ) else class_num
-            ), 
+            "num_classes": None if dynamic_vocabulary else class_num, 
             "image_size": image_shape[0], 
             "channels": image_shape[-1]
         }
@@ -1645,8 +1637,9 @@ def get_model(
         # Configured continual runs read their buffer flag; direct runs use the keyword flag.
         use_buffer = config.continually_learn.use_buffer \
                     if config is not None else kwargs.get("use_buffer", False)
-        # Dynamic checkpoints need their paired persisted label mapping.
+        # Dynamic checkpoints need their paired persisted label mapping; fixed hybrid heads do not.
         if not use_buffer and weights_path is not None \
+        and not hybrid_fixed_vocabulary \
         and model_name in _DIFFUSION_MODELS \
         and not wrapper_kwargs.get("seen_classes"):
             raise ValueError(

@@ -9,7 +9,6 @@ import numpy as np
 import tensorflow as tf
 
 from semantic_consolidation.objectives import (
-    modulation_separation_loss, 
     multiview_barlow_loss, 
     orthogonal_projection_loss
 )
@@ -172,15 +171,15 @@ class TMCLObjectiveTests(unittest.TestCase):
             positive, negative, square_loss=True
         )), 4., places=6)
 
-    def test_official_opl_remains_distinct_from_legacy_squared_separation(self) -> None:
-        """Adding the official loss does not silently change the historic objective."""
+    def test_default_opl_uses_absolute_cross_cosine_instead_of_squared(self) -> None:
+        """A half-aligned negative separates the absolute and squared OPL variants."""
 
         positive = tf.constant([[1., 0.], [1., 0.]])
         negative = tf.constant([[0.5, math.sqrt(0.75)]])
-        official = orthogonal_projection_loss(positive, negative)
-        legacy = modulation_separation_loss(tf.concat([positive, negative], axis=0), [True, True, False])
-        self.assertAlmostEqual(float(official), 0.5, places=6)
-        self.assertAlmostEqual(float(legacy), 0.25, places=6)
+        absolute = orthogonal_projection_loss(positive, negative)
+        squared = orthogonal_projection_loss(positive, negative, square_loss=True)
+        self.assertAlmostEqual(float(absolute), 0.5, places=6)
+        self.assertAlmostEqual(float(squared), 0.25, places=6)
 
     def test_opl_gradients_reach_both_feature_groups(self) -> None:
         """Class separation supplies finite nonzero gradients through every group."""

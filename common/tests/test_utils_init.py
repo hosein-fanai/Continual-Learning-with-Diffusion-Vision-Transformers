@@ -22,8 +22,8 @@ class UtilsInitializationTests(unittest.TestCase):
 
         previous_cwd, previous_path = Path.cwd(), list(sys.path)
         root = Path(utils.__file__).resolve().parents[1]
-        thesis = root / "files" / "notebooks" / "thesis"
-        expected_paths = (str(root), str(thesis))
+        notebooks = root / "files" / "notebooks"
+        expected_paths = (str(root), str(notebooks))
         backend = types.ModuleType("tensorflow")
         imported_backends = []
         real_import = builtins.__import__

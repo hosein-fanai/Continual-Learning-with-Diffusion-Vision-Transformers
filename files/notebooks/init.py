@@ -27,7 +27,7 @@ def _set_paths(root: Path) -> Path:
             against the current working directory before changing it.
 
     Returns:
-        Path: Absolute checkout root. The root and its ``files/notebooks/thesis``
+        Path: Absolute checkout root. The root and its ``files/notebooks``
             directory are prepended to ``sys.path`` only when absent. No
             scientific libraries are imported or device settings changed.
 
@@ -36,7 +36,7 @@ def _set_paths(root: Path) -> Path:
     """
 
     root = root.resolve()
-    for path in (root, root / "files" / "notebooks" / "thesis"):
+    for path in (root, root / "files" / "notebooks"):
         # Repeated setup must not accumulate duplicate import locations.
         if str(path) not in sys.path:
             sys.path.insert(0, str(path))
@@ -100,7 +100,7 @@ def prepare_notebook(
     or checkout_name in {".", ".."}:
         raise ValueError("checkout_name must be a single directory name.")
 
-    markers = ("common/config.py", "semantic_consolidation/config.py", "diffusion/__init__.py")
+    markers = ("common/config.py", "semantic_consolidation/tmcl.py", "diffusion/__init__.py")
     locations = (Path.cwd(), *Path.cwd().parents, Path.cwd() / checkout_name, 
                  Path("/kaggle/working") / checkout_name, Path("/content") / checkout_name)
     root = next((path for path in locations
@@ -139,7 +139,7 @@ def prepare_notebook(
 
     root = _set_paths(root)
 
-    from files.notebooks.thesis.bootstrap import prepare_runtime
+    from files.notebooks.bootstrap import prepare_runtime
 
 
     versions = prepare_runtime(

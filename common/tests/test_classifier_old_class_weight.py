@@ -27,6 +27,7 @@ class OldClassWeightTests(unittest.TestCase):
         )
         teacher = self.make_network(num_classes=2)
         teacher.trainable = False
+        # Explicit task metadata maps the teacher's columns into the student vocabulary.
         if old_ids is not None:
             object.__setattr__(teacher, "_diffusion_task_class_ids", tuple(old_ids))
         wrapper.set_teacher_network(teacher)
@@ -145,5 +146,6 @@ class OldClassWeightTests(unittest.TestCase):
         self.assertEqual(restored.clf_old_class_loss_weight, 10.)
 
 
+# Run the old-class weighting regressions independently when requested.
 if __name__ == "__main__":
     unittest.main()

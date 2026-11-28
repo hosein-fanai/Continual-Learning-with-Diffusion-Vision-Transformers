@@ -1,4 +1,4 @@
-"""Explicit paper-derived TMCL budgets, separate from the legacy joint route.
+"""Explicit paper-derived TMCL budgets for native DiT representations.
 
 Defaults follow Appendix A of https://arxiv.org/html/2505.14125v3. The native
 DiT backbone, TensorFlow augmentations and 2048-wide projectors are declared
@@ -29,6 +29,7 @@ class TMCLSettings:
     learning_rate: float = 0.001
     acquisition_learning_rate: float = 0.01
     weight_decay: float = 0.0001
+    gradient_clip_norm: float | None = 3.0
     modulation_decay_start: float = 0.4
     modulation_decay_end: float = 0.04
     min_learning_rate: float = 0.000001

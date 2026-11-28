@@ -6,6 +6,15 @@ noise schedules, callbacks, and metrics. The package targets TensorFlow 2.20
 with native Keras 3
 and uses channels-last image tensors.
 
+Regression suites live in [`tests/`](tests/README.md). Run them from the project
+root with `python -m unittest discover -s diffusion/tests -t .`.
+`python common/test.py` also runs these suites through the project-wide class
+coverage registry. Production module `__main__` blocks demonstrate their classes
+with default settings and small synthetic inputs; for example,
+`python -m diffusion.models.transformer.diffusion_transformer` runs one forward
+pass. Required dimensions or companion objects are supplied where a class needs
+them, while optional architecture and schedule settings retain their defaults.
+
 Models support class growth through the wrapper's task-boundary reconstruction.
 Direct `network.add_class()` on a built model remains unsupported. Progressive
 depth growth uses the existing `add_depths()` API and retains trained layers;

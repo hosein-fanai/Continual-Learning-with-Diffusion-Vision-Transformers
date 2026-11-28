@@ -1,0 +1,798 @@
+"""Regression checks for DiTEncoderDecoderClassifier through its production model API."""
+
+import unittest
+from diffusion.models.transformer.di_t_encoder_decoder_classifier import (
+    DiTEncoderDecoderClassifier, 
+    DiTClassifier, 
+    DiTDecoder, 
+    DiTEncoderDecoder, 
+    tf, 
+    variable_path
+)
+from diffusion.tests._support import DiffusionSelfTestCase
+
+
+def run_self_tests() -> dict[str, str]:
+    """Run functional API tests for the encoder-decoder classifier.
+
+    Returns:
+        dict[str, str]: ``{"DiTEncoderDecoderClassifier": "passed"}`` after
+        inheritance, material three/four-input routing, decoder context,
+        classifier modes, symbolic build, resolution execution, wrapper
+        training, growth, gradients, and serialization pass.
+
+    The checks construct small TensorFlow models, reset Keras session state, and
+    seed random streams. Successful completion returns the named pass mapping;
+    failed numerical, shape, serialization, or invalid-input expectations raise.
+
+    Raises:
+        AssertionError: If a regression expectation fails.
+        tf.errors.InvalidArgumentError: If a TensorFlow numerical assertion fails.
+    """
+
+    tf.keras.backend.clear_session()
+    tf.random.set_seed(109)
+
+
+    from diffusion.models.wrapper.diffusion_classifier import DiffusionClassifier
+    from diffusion.models.wrapper.diffusion_classifier_v2 import DiffusionClassifierV2
+
+
+    encoder_kwargs = {
+        "num_classes": 2, 
+        "use_cfg": True, 
+        "timesteps": 4, 
+        "image_size": 4, 
+        "channels": 1, 
+        "patch_size": 2, 
+        "dim": 4, 
+        "depth": 0, 
+        "mha_num_heads": 1, 
+        "vit_block_mlp_ratio": 1.0, 
+        "feature_aggregation_ids_dict": {1: tuple([-1])}, 
+        "clf_connection_ids_dict": {-1: tuple([-1])} 
+    }
+    decoder_kwargs = {
+        "depth": 0, 
+        "shift_inputs": False, 
+        "use_unpatchify": True 
+    }
+
+    assert issubclass(DiTEncoderDecoderClassifier, DiTEncoderDecoder)
+    assert issubclass(DiTEncoderDecoderClassifier, DiTClassifier)
+    assert DiTEncoderDecoderClassifier.__mro__[1:3] == (
+        DiTEncoderDecoder, DiTClassifier
+    )
+
+    model = DiTEncoderDecoderClassifier(
+        encoder_kwargs=encoder_kwargs, 
+        decoder_kwargs=decoder_kwargs, 
+        name="encoder_decoder_classifier" 
+    )
+    assert model.encoder is model
+    assert isinstance(model.decoder, DiTDecoder)
+    assert model.supports_teacher_forcing is True
+    assert model.use_unpatchify is False
+    assert model.built and model.decoder.built
+    assert model.decoder.build_ is False
+    assert model.image_size == model.decoder.image_size == 4
+    assert model.timesteps == model.decoder.timesteps == 4
+    assert model.num_classes == model.decoder.num_classes == 2
+    assert model.decoder.encoder_output_grid_size == 2
+    assert model.decoder.encoder_output_dim == 4
+    assert model.name_prefix == "encoder_model__"
+    assert model.decoder.name_prefix == "decoder_model__"
+
+    public_apis = {
+        "build", "_build_model", "call", "set_current_resolution", 
+        "embed_conditions", "embed_inputs", "prepend_single_token", 
+        "slice_and_flatten_tokens", "encode", "add_depths", 
+        "get_variables_names", "set_max_encoder_num", "predict_noise", 
+        "compute_class", "predict_class", "get_config", "from_config" 
+    }
+    assert all(callable(getattr(model, name)) for name in public_apis)
+
+    images = tf.reshape(tf.linspace(-1.0, 1.0, 32), (2, 4, 4, 1))
+    decoder_images = tf.reverse(images, axis=[1])
+    times = tf.constant([0, 3], dtype=tf.int32)
+    labels = tf.constant([1, 2], dtype=tf.uint8)
+    three_inputs = (images, times, labels)
+    four_inputs = (images, times, labels, decoder_images)
+
+    three_outputs = model(three_inputs, training=False)
+    explicit_fallback = model(
+        (images, times, labels, images), 
+        training=False 
+    )
+    tf.debugging.assert_near(
+        three_outputs["noises"], explicit_fallback["noises"]
+    )
+    tf.debugging.assert_near(
+        three_outputs["classes"], explicit_fallback["classes"]
+    )
+    assert set(three_outputs) == {"noises", "classes"}
+    assert three_outputs["noises"].shape == (2, 4, 4, 1)
+    assert three_outputs["classes"].shape == (2, 2)
+    tf.debugging.assert_near(
+        tf.reduce_sum(three_outputs["classes"], axis=-1), 
+        tf.ones(tuple([2])) 
+    )
+
+    full_outputs = model(
+        four_inputs, 
+        full_return=True, 
+        training=False 
+    )
+    assert set(full_outputs) == {
+        "noises", "classes", "cond", "features_list", "regs_list", 
+        "z_vals_list", "clf_cond", "clf_features_list", "clf_regs_list", 
+        "clf_z_vals_list", "decoder_cond", "decoder_features_list", 
+        "encoder_cond", "encoder_features_list" 
+    }
+    assert full_outputs["noises"].shape == (2, 4, 4, 1)
+    assert full_outputs["classes"].shape == (2, 2)
+    assert full_outputs["encoder_cond"] is full_outputs["cond"]
+    assert full_outputs["encoder_features_list"] is full_outputs["features_list"]
+    assert len(full_outputs["features_list"]) == model.depth + 1
+    assert len(full_outputs["decoder_features_list"]) == model.decoder.depth + 1
+
+    encoded = model.encode(three_inputs, training=False)
+    assert len(encoded) == 5
+    assert encoded[0].shape == (2, 4, 4)
+    decoder_tokens, decoder_cond, decoder_features = model.decoder.decode(
+        (decoder_images, times, labels), 
+        encoded[1], 
+        encoded[2], 
+        training=False 
+    )
+    direct_noises = model.decoder.unpatchifier(
+        (decoder_tokens, decoder_cond), 
+        training=False 
+    )
+    tf.debugging.assert_near(full_outputs["noises"], direct_noises)
+    assert decoder_features[-1].shape == decoder_tokens.shape
+    direct_decoder_outputs = model.decoder(
+        (decoder_images, times, labels), 
+        encoded[1], 
+        encoded[2], 
+        full_return=True, 
+        training=False 
+    )
+    tf.debugging.assert_near(
+        direct_decoder_outputs["noises"], 
+        full_outputs["noises"] 
+    )
+
+    predicted_noise = model.predict_noise(four_inputs, training=False)
+    tf.debugging.assert_near(predicted_noise, full_outputs["noises"])
+    noise_details = model.predict_noise(
+        four_inputs, 
+        full_return=True, 
+        training=False 
+    )
+    assert len(noise_details) == 5
+    tf.debugging.assert_near(noise_details[0], predicted_noise)
+    assert noise_details[1] is not None and len(noise_details[2]) == 1
+
+    predicted_classes = model.predict_class(four_inputs, training=False)
+    tf.debugging.assert_near(predicted_classes, full_outputs["classes"])
+    class_details = model.predict_class(
+        four_inputs, 
+        full_return=True, 
+        training=False 
+    )
+    assert len(class_details) == 5
+    computed_classes = model.compute_class(
+        encoded[2], 
+        direct_noises, 
+        times, 
+        labels, 
+        training=False 
+    )
+    tf.debugging.assert_near(computed_classes[0], predicted_classes)
+
+    # Select decoder output-projection weights for the decoder-gradient regression.
+    decoder_head_kernels = [
+        variable for variable in model.decoder.trainable_variables
+        if "unpatchifier__ffn/kernel" in variable_path(variable)
+    ]
+    assert len(decoder_head_kernels) == 1
+    decoder_head_kernel = decoder_head_kernels[0]
+    decoder_head_kernel.assign(tf.reshape(
+        tf.linspace(-0.5, 0.5, tf.size(decoder_head_kernel)), 
+        decoder_head_kernel.shape 
+    ))
+    same_decoder_outputs = model(
+        (images, times, labels, images), training=False
+    )
+    distinct_decoder_outputs = model(four_inputs, training=False)
+    assert float(tf.reduce_max(tf.abs(
+        same_decoder_outputs["noises"]
+        - distinct_decoder_outputs["noises"]
+    ))) > 1e-4
+    tf.debugging.assert_near(
+        same_decoder_outputs["classes"], 
+        distinct_decoder_outputs["classes"] 
+    )
+    tf.debugging.assert_near(
+        model.predict_class(
+            (images, times, labels, images), training=False
+        ), 
+        model.predict_class(four_inputs, training=False) 
+    )
+
+    cond, time_embeds, label_embeds = model.embed_conditions(
+        times, 
+        labels, 
+        model.cond_type, 
+        full_return=True, 
+        training=False 
+    )
+    assert cond.shape == time_embeds.shape == label_embeds.shape == (2, 4)
+    embedded, embedded_cond = model.embed_inputs(
+        three_inputs, 
+        model.cond_type, 
+        training=False 
+    )
+    assert embedded.shape == (2, 4, 4)
+    tf.debugging.assert_near(embedded_cond, cond)
+    assert model.slice_and_flatten_tokens(embedded, 0, 1).shape == (2, 4)
+
+    model.set_max_encoder_num(-1)
+    assert model.max_encoder_num == -1
+    model.set_max_encoder_num()
+    assert isinstance(model.max_encoder_num, int)
+    variable_names = model.get_variables_names()
+    assert len(variable_names) == len(model.trainable_variables)
+    assert not any("encoder_model__unpatchifier" in name for name in variable_names)
+    decoder_variable_ids = {id(value) for value in model.decoder.trainable_variables}
+    assert decoder_variable_ids
+    assert any(id(value) in decoder_variable_ids for value in model.trainable_variables)
+
+    with tf.GradientTape() as tape:
+        training_outputs = model(four_inputs, training=True)
+        objective = (
+            tf.reduce_sum(training_outputs["noises"])
+            + tf.reduce_sum(training_outputs["classes"])
+        )
+    gradients = tape.gradient(objective, model.trainable_variables)
+    gradient_by_id = {
+        id(variable): gradient
+        for variable, gradient in zip(model.trainable_variables, gradients)
+    }
+    assert any(
+        gradient_by_id[id(variable)] is not None
+        for variable in model.decoder.trainable_variables
+    )
+    # Exclude decoder variables when checking which encoder/classifier weights received
+    # gradients.
+    assert any(
+        gradient is not None
+        for variable, gradient in zip(model.trainable_variables, gradients)
+        if id(variable) not in decoder_variable_ids
+    )
+
+    model.set_current_resolution(8)
+    assert model.current_resolution == model.decoder.current_resolution == 8
+    resized_images = tf.image.resize(images, (8, 8), method="nearest")
+    resized_outputs = model((
+        resized_images, 
+        times, 
+        labels, 
+        tf.reverse(resized_images, axis=[1]) 
+    ), training=False)
+    assert resized_outputs["noises"].shape == (2, 8, 8, 1)
+    assert resized_outputs["classes"].shape == (2, 2)
+    model.set_current_resolution()
+    assert model.current_resolution == model.decoder.current_resolution == 4
+
+    config = model.get_config()
+    assert config["encoder_kwargs"] == encoder_kwargs
+    assert config["decoder_kwargs"] == decoder_kwargs
+    assert config["build"] is True
+    clone = DiTEncoderDecoderClassifier.from_config(config)
+    clone_outputs = clone(four_inputs, training=False)
+    assert clone_outputs["noises"].shape == (2, 4, 4, 1)
+    assert clone_outputs["classes"].shape == (2, 2)
+    assert len(clone.weights) == len(model.weights)
+    assert clone.name == model.name
+    assert clone.dtype_policy.name == model.dtype_policy.name
+    assert clone.trainable is model.trainable
+
+    keras_state_model = DiTEncoderDecoderClassifier(
+        encoder_kwargs=encoder_kwargs, 
+        decoder_kwargs=decoder_kwargs, 
+        build=False, 
+        trainable=False, 
+        dtype="float64", 
+        name="serialized_encoder_decoder_classifier" 
+    )
+    keras_state_clone = DiTEncoderDecoderClassifier.from_config(
+        keras_state_model.get_config()
+    )
+    assert keras_state_clone.name == "serialized_encoder_decoder_classifier"
+    assert keras_state_clone.trainable is False
+    assert keras_state_clone.dtype_policy.name == "float64"
+    assert keras_state_clone.decoder.dtype_policy.name == "float64"
+    assert keras_state_clone.dynamic is keras_state_model.dynamic
+
+    wide_condition_model = DiTEncoderDecoderClassifier(
+        encoder_kwargs={
+            **encoder_kwargs, 
+            "cond_dim": 6 
+        }, 
+        decoder_kwargs={
+            **decoder_kwargs, 
+            "depth": 1, 
+            "cond_dim": 8, 
+            "decoder_separate_cond": True, 
+            "mha_num_heads": 1, 
+            "vit_block_mlp_ratio": 1.0 
+        } 
+    )
+    wide_condition_outputs = wide_condition_model(
+        four_inputs, 
+        full_return=True, 
+        training=False 
+    )
+    assert wide_condition_model.decoder.cond_dim == 8
+    assert wide_condition_outputs["cond"].shape == (2, 6)
+    assert wide_condition_outputs["decoder_cond"].shape == (2, 8)
+    assert len(wide_condition_outputs["decoder_features_list"]) == 2
+
+    conditionless_model = DiTEncoderDecoderClassifier(
+        encoder_kwargs={
+            **encoder_kwargs, 
+            "cond_type": None, 
+            "ln_no_adaptation": True 
+        }, 
+        decoder_kwargs={
+            **decoder_kwargs, 
+            "ln_no_adaptation": True 
+        } 
+    )
+    conditionless_outputs = conditionless_model(
+        four_inputs, 
+        full_return=True, 
+        training=False 
+    )
+    assert conditionless_outputs["cond"] is None
+    assert conditionless_outputs["decoder_cond"].shape == (2, 4)
+    assert conditionless_outputs["noises"].shape == (2, 4, 4, 1)
+
+    deferred = DiTEncoderDecoderClassifier(
+        decoder_kwargs=decoder_kwargs, 
+        build=False, 
+        **encoder_kwargs
+    )
+    assert deferred.built is False
+    deferred_shapes = deferred._build_model(call_model=False)
+    assert deferred_shapes == [
+        tf.TensorShape([None, 4, 4, 1]), 
+        tf.TensorShape([None]), 
+        tf.TensorShape([None]), 
+        tf.TensorShape([None, 4, 4, 1]) 
+    ]
+    assert deferred.outputs is None
+    deferred.build()
+    assert deferred.built
+    assert deferred(three_inputs)["noises"].shape == (2, 4, 4, 1)
+
+    growth = model.add_depths({
+        "network": "vision_transformer_block", 
+        "classifier": [] 
+    })
+    assert growth["network"] == {"before": 0, "added": 1, "after": 1}
+    assert growth["classifier"] == {"before": 1, "added": 0, "after": 1}
+    assert model.depth == 1 and model.decoder.depth == 0
+    assert model(four_inputs)["noises"].shape == (2, 4, 4, 1)
+
+    aggregate_model = DiTEncoderDecoderClassifier(
+        encoder_kwargs={
+            **encoder_kwargs, 
+            "aggregate_from_noises": True 
+        }, 
+        decoder_kwargs=decoder_kwargs 
+    )
+    assert aggregate_model.use_unpatchify is False
+    assert not any(
+        "encoder_model__unpatchifier" in variable_path(variable)
+        for variable in aggregate_model.trainable_variables
+    )
+    # Locate the decoder output projection for the resumed-gradient regression.
+    aggregate_head_kernels = [
+        variable for variable in aggregate_model.decoder.trainable_variables
+        if "unpatchifier__ffn/kernel" in variable_path(variable)
+    ]
+    assert len(aggregate_head_kernels) == 1
+    aggregate_head_kernel = aggregate_head_kernels[0]
+    aggregate_head_kernel.assign(tf.reshape(
+        tf.linspace(-0.5, 0.5, tf.size(aggregate_head_kernel)), 
+        aggregate_head_kernel.shape 
+    ))
+    # Locate the classifier adaptive-normalization bias for the classifier-gradient regression.
+    aggregate_gate_biases = [
+        variable for variable in aggregate_model.trainable_variables
+        if "clf_depth_1_encoder_block__mha_layer_norm__"
+           "mlp__final_layer/bias" in variable_path(variable)
+    ]
+    assert len(aggregate_gate_biases) == 1
+    aggregate_gate_bias = aggregate_gate_biases[0]
+    aggregate_gate_dim = aggregate_model.clf_layers_dicts[0][
+        aggregate_model.VTB
+    ].query_dim
+    aggregate_gate_bias.assign(tf.concat([
+        tf.zeros(tuple([aggregate_gate_bias.shape[0] - aggregate_gate_dim])), 
+        tf.ones(tuple([aggregate_gate_dim])) 
+    ], axis=0))
+    aggregate_same_outputs = aggregate_model(
+        (images, times, labels, images), training=False
+    )
+    aggregate_outputs = aggregate_model(four_inputs, training=False)
+    assert float(tf.reduce_max(tf.abs(
+        aggregate_same_outputs["noises"] - aggregate_outputs["noises"]
+    ))) > 1e-4
+    assert float(tf.reduce_max(tf.abs(
+        aggregate_same_outputs["classes"] - aggregate_outputs["classes"]
+    ))) > 1e-4
+    tf.debugging.assert_near(
+        aggregate_outputs["classes"], 
+        aggregate_model.predict_class(four_inputs, training=False) 
+    )
+    aggregate_config = aggregate_model.get_config()
+    assert aggregate_config["aggregate_from_noises"] is True
+    assert aggregate_config["use_unpatchify"] is False
+    aggregate_clone = DiTEncoderDecoderClassifier.from_config(
+        aggregate_config
+    )
+    assert aggregate_clone.aggregate_from_noises is True
+    assert aggregate_clone.use_unpatchify is False
+    assert not any(
+        "encoder_model__unpatchifier" in variable_path(variable)
+        for variable in aggregate_clone.trainable_variables
+    )
+    assert aggregate_clone(four_inputs)["classes"].shape == (2, 2)
+    try:
+        DiTEncoderDecoderClassifier(
+            encoder_kwargs={
+                **encoder_kwargs, 
+                "aggregate_from_noises": True 
+            }, 
+            decoder_kwargs={
+                **decoder_kwargs, 
+                "use_unpatchify": False 
+            }, 
+            build=False 
+        )
+    except ValueError as error:
+        assert "decoder use_unpatchify=True" in str(error)
+    # Fail this regression if no exception occurs: {method.__name__} must reject malformed input
+    # arity.
+    else:
+        raise AssertionError(
+            "Noise-based classification must require decoder unpatchification"
+        )
+    for incompatible_decoder_kwargs in (
+        {**decoder_kwargs, "image_size": 8}, 
+        {**decoder_kwargs, "channels": 2} 
+    ):
+        try:
+            DiTEncoderDecoderClassifier(
+                encoder_kwargs={
+                    **encoder_kwargs, 
+                    "aggregate_from_noises": True 
+                }, 
+                decoder_kwargs=incompatible_decoder_kwargs, 
+                build=False 
+            )
+        except ValueError as error:
+            assert "encoder and decoder image_size/channels" in str(error)
+        # Fail this regression if no exception occurs: {method.__name__} must reject malformed
+        # input arity.
+        else:
+            raise AssertionError(
+                "Noise-based classification must require matching image metadata"
+            )
+    try:
+        DiTEncoderDecoderClassifier(
+            encoder_kwargs={
+                **encoder_kwargs, 
+                "aggregate_from_noises": True 
+            }, 
+            decoder_kwargs={
+                **decoder_kwargs, 
+                "depth": 1, 
+                "vit_block_ids": [], 
+                "downsample_ids": [1] 
+            }, 
+            build=False 
+        )
+    except ValueError as error:
+        assert "final token grid" in str(error)
+    # Fail this regression if no exception occurs: {method.__name__} must reject malformed input
+    # arity.
+    else:
+        raise AssertionError(
+            "Noise-based classification must require a restored decoder grid"
+        )
+
+    shifted_token_model = DiTEncoderDecoderClassifier(
+        encoder_kwargs=encoder_kwargs, 
+        decoder_kwargs={
+            **decoder_kwargs, 
+            "shift_inputs": True, 
+            "cls_token_type": "new_weight" 
+        } 
+    )
+    shifted_token_outputs = shifted_token_model(four_inputs, training=False)
+    assert shifted_token_outputs["noises"].shape == (2, 4, 4, 1)
+    assert shifted_token_outputs["classes"].shape == (2, 2)
+
+    wrapper_network = DiTEncoderDecoderClassifier(
+        encoder_kwargs=encoder_kwargs, 
+        decoder_kwargs=decoder_kwargs, 
+        name="wrapped_encoder_decoder_classifier" 
+    )
+    wrapper = DiffusionClassifier(
+        network=wrapper_network, 
+        use_ema=False, 
+        test_network_name="raw", 
+        scheduler_name="linear", 
+        test_steps=2, 
+        p_uncond=0.0, 
+        mask_by_nulls=False, 
+        seed=73 
+    )
+    wrapper.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-3), 
+        loss="mse", 
+        run_eagerly=True 
+    )
+    wrapper_raw_outputs = wrapper_network(three_inputs, training=False)
+    assert wrapper_raw_outputs["noises"].shape == (2, 4, 4, 1)
+    assert wrapper_raw_outputs["classes"].shape == (2, 2)
+    wrapper_results = wrapper.train_step((images, labels - 1))
+    assert {
+        "loss", "noise_loss", "classifier_loss", "classifier_accuracy"
+    } == set(wrapper_results)
+    assert all(
+        bool(tf.math.is_finite(value)) for value in wrapper_results.values()
+    )
+    wrapper_progressive = wrapper.fit_progressively(
+        stage_tasks="depths_only", 
+        depths=[{
+            "network": [], 
+            "classifier": [], 
+            "decoder": "vision_transformer_block" 
+        }], 
+        x=(images, labels - 1), 
+        batch_size=2, 
+        stage_epochs=0, 
+        final_epochs=0, 
+        stages_verbose=False, 
+        verbose=0 
+    )
+    assert wrapper_progressive.progressive_stages[-1][
+        "depth_growth"
+    ]["decoder"]["added"] == 1
+    assert wrapper.network.decoder.depth == 1
+    assert "noise_loss" in wrapper.train_step((images, labels - 1))
+
+    v2_network = DiTEncoderDecoderClassifier(
+        encoder_kwargs=encoder_kwargs, 
+        decoder_kwargs={
+            **decoder_kwargs, 
+            "depth": 1, 
+            "mha_num_heads": 1, 
+            "vit_block_mlp_ratio": 1.0 
+        } 
+    )
+    v2_wrapper = DiffusionClassifierV2(
+        network=v2_network, 
+        use_ema=False, 
+        test_network_name="raw", 
+        scheduler_name="linear", 
+        test_steps=2, 
+        p_uncond=0.0, 
+        mask_by_nulls=False, 
+        seed=79 
+    )
+    v2_wrapper.compile(
+        optimizer=tf.keras.optimizers.Adam(1e-3), 
+        loss="mse", 
+        run_eagerly=True 
+    )
+    generator_results = v2_wrapper.generator_train_step((images, labels - 1))
+    classifier_results = v2_wrapper.discriminator_train_step(
+        (images, labels - 1)
+    )
+    assert "noise_loss" in generator_results
+    assert {"classifier_loss", "classifier_accuracy"} <= set(
+        classifier_results
+    )
+    assert len(v2_wrapper.gen_trainable_variables) + len(
+        v2_wrapper.clf_trainable_variables
+    ) == len(v2_network.trainable_variables)
+    v2_progressive = v2_wrapper.fit_progressively(
+        stage_tasks="depths_only", 
+        depths=[{
+            "network": [], 
+            "classifier": [], 
+            "decoder": "vision_transformer_block"
+        }], 
+        x=(images, labels - 1), 
+        batch_size=2, 
+        stage_epochs=0, 
+        final_epochs=0, 
+        stages_verbose=False, 
+        verbose=0 
+    )
+    assert v2_progressive.progressive_stages[-1][
+        "depth_growth"
+    ]["decoder"]["added"] == 1
+    assert v2_network.decoder.depth == 2
+    assert "noise_loss" in v2_wrapper.generator_train_step(
+        (images, labels - 1)
+    )
+    assert len(v2_wrapper.gen_trainable_variables) + len(
+        v2_wrapper.clf_trainable_variables
+    ) == len(v2_network.trainable_variables)
+    for source_wrapper in (wrapper, v2_wrapper):
+        restored_wrapper = type(source_wrapper).from_config(
+            source_wrapper.get_config()
+        )
+        assert isinstance(
+            restored_wrapper.network, DiTEncoderDecoderClassifier
+        )
+        assert len(restored_wrapper.network.weights) == len(
+            source_wrapper.network.weights
+        ), (
+            type(source_wrapper).__name__, 
+            len(source_wrapper.network.weights), 
+            len(restored_wrapper.network.weights)
+        )
+        for source, restored in zip(
+            source_wrapper.network.weights, 
+            restored_wrapper.network.weights 
+        ):
+            assert source is not restored
+            assert source.shape == restored.shape
+
+    for malformed_inputs in (
+        (images, times), 
+        (images, times, labels, decoder_images, decoder_images)
+    ):
+        for method in (model.call, model.predict_noise, model.predict_class):
+            try:
+                method(malformed_inputs, training=False)
+            except ValueError as error:
+                assert "inputs must contain images, times, labels" in str(error)
+            # Fail this regression if no exception occurs: {method.__name__} must reject
+            # malformed input arity.
+            else:
+                raise AssertionError(
+                    f"{method.__name__} must reject malformed input arity"
+                )
+
+    # Fresh implicit mutable routing dictionaries must remain reusable across
+    # sequential construction.
+    implicit_config = {
+        key: value
+        for key, value in encoder_kwargs.items()
+        if key not in (
+            "feature_aggregation_ids_dict", 
+            "clf_connection_ids_dict" 
+        )
+    }
+    first = DiTEncoderDecoderClassifier(
+        decoder_kwargs=decoder_kwargs, 
+        build=False, 
+        **implicit_config 
+    )
+    second = DiTEncoderDecoderClassifier(
+        decoder_kwargs=decoder_kwargs, 
+        build=False, 
+        **implicit_config 
+    )
+    assert first.feature_aggregation_ids_dict == second.feature_aggregation_ids_dict
+    assert first.clf_connection_ids_dict == second.clf_connection_ids_dict
+
+    progressive = DiTEncoderDecoderClassifier(
+        encoder_kwargs=encoder_kwargs, 
+        decoder_kwargs=decoder_kwargs, 
+        build=False 
+    )
+    before_depths = (
+        progressive.depth, 
+        progressive.clf_depth, 
+        progressive.decoder.depth 
+    )
+    try:
+        progressive.add_depths({
+            "network": "vision_transformer_block", 
+            "classifier": "vision_transformer_block", 
+            "decoder": "not_a_layer" 
+        })
+    except ValueError:
+        pass
+    # Fail this regression if no exception occurs: Invalid branch growth must fail preflight.
+    else:
+        raise AssertionError("Invalid branch growth must fail preflight.")
+    assert (
+        progressive.depth, 
+        progressive.clf_depth, 
+        progressive.decoder.depth 
+    ) == before_depths
+    progressive_growth = progressive.add_depths({
+        "network": "vision_transformer_block", 
+        "classifier": "vision_transformer_block", 
+        "decoder": "vision_transformer_block" 
+    })
+    assert progressive_growth == {
+        "network": {"before": 0, "added": 1, "after": 1}, 
+        "classifier": {"before": 1, "added": 1, "after": 2}, 
+        "decoder": {"before": 0, "added": 1, "after": 1} 
+    }
+    assert progressive.decoder.encoder_feature_dims == [4, 4]
+    progressive_outputs = progressive(three_inputs, training=False)
+    assert progressive_outputs["noises"].shape == (2, 4, 4, 1)
+    assert progressive_outputs["classes"].shape == (2, 2)
+    progressive_clone = DiTEncoderDecoderClassifier.from_config(
+        progressive.get_config()
+    )
+    progressive_clone(three_inputs, training=False)
+    progressive_clone.set_weights(progressive.get_weights())
+    assert progressive_clone.depth == 1
+    assert progressive_clone.clf_depth == 2
+    assert progressive_clone.decoder.depth == 1
+    clone_outputs = progressive_clone(three_inputs, training=False)
+    tf.debugging.assert_near(
+        clone_outputs["noises"], progressive_outputs["noises"]
+    )
+
+    vae_encoder_kwargs = {
+        **encoder_kwargs, 
+        "depth": 4, 
+        "vit_block_ids": [1, 4], 
+        "reshaper_ids_dict": {2: "flatten", 3: "unflatten"}, 
+        "reshaper_kwargs": {"add_kl": True, "latent_dim_ratio": [0.5]}
+    }
+    vae_decoder_kwargs = {
+        **decoder_kwargs, 
+        "depth": 1, 
+        "mha_num_heads": 1, 
+        "vit_block_mlp_ratio": 1.0 
+    }
+    for wrapper_type in (DiffusionClassifier, DiffusionClassifierV2):
+        vae_model = DiTEncoderDecoderClassifier(
+            encoder_kwargs=vae_encoder_kwargs, 
+            decoder_kwargs=vae_decoder_kwargs 
+        )
+        vae_wrapper = wrapper_type(
+            network=vae_model, 
+            use_ema=False, 
+            swap_noise_image=True, 
+            test_steps=2 
+        )
+        vae_sample = vae_wrapper.sample_vae(
+            network_name="raw", labels=[1, 2]
+        )
+        assert vae_sample.shape == (2, 4, 4, 1)
+        assert bool(tf.reduce_all(tf.math.is_finite(vae_sample)))
+
+    tf.keras.backend.clear_session()
+    return {"DiTEncoderDecoderClassifier": "passed"}
+
+
+class DiTEncoderDecoderClassifierSelfTestCase(DiffusionSelfTestCase):
+    """Expose the preserved model regression suite to unittest discovery."""
+
+    def test_model_self_tests(self) -> None:
+        """Require the complete production-class pass mapping."""
+
+        self.assertEqual(run_self_tests(), {"DiTEncoderDecoderClassifier": "passed"})
+
+
+# Run this test module through unittest when invoked directly.
+if __name__ == "__main__":
+    unittest.main()

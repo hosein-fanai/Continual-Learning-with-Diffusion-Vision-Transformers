@@ -1,6 +1,5 @@
 """TMCL VI/MI sessions using the existing DiT, trainer and recovery core.
 
-This entry point deliberately does not call the legacy joint-fit controller.
 It implements representation pretraining, modulation acquisition and current-
 image consolidation. Classification readouts are separate downstream objects.
 """
@@ -24,11 +23,11 @@ from common.recovery import (
 from common.runtime import derive_seed
 from common.study_artifacts import source_files
 from common.train import train_model
-from semantic_consolidation.controller import _json_value, weight_digest
 from semantic_consolidation.tmcl_adapter import TMCLDiTAdapter
 from semantic_consolidation.tmcl_config import TMCLSettings
-from semantic_consolidation.tmcl_optimizers import TMCLAdamW
+from semantic_consolidation.tmcl_optimizers import TMCLAdamW, tmcl_weight_decay_exclusions
 from semantic_consolidation.tmcl_phases import TMCLPhase, build_tmcl_heads
+from semantic_consolidation.tmcl_state import json_value, weight_digest
 
 
 class _PhaseRate(tf.keras.callbacks.Callback):
@@ -87,7 +86,7 @@ class TMCLTrainer:
         self.previous: dict[str, object] | None = None
         self.feature_dim: int | None = None
         self._in_progress = False
-        network_config = _json_value(self.adapter.network.get_config())
+        network_config = json_value(self.adapter.network.get_config())
         # Keras assigns process-local display suffixes; they do not identify model mathematics.
         network_config.pop("name", None)
         self.identity = fingerprint_state({
@@ -117,7 +116,9 @@ class TMCLTrainer:
                 learning_rate=self.settings.learning_rate * self.settings.batch_size / 256., 
                 weight_decay=self.settings.weight_decay
             )
-            optimizer.exclude_from_weight_decay(var_list=[value for value in variables if len(value.shape) == 1])
+            optimizer.exclude_from_weight_decay(var_list=tmcl_weight_decay_exclusions(
+                variables, [self.adapter.network, *self.heads.values()]
+            ))
             optimizer.build(variables)
             setattr(self, name, optimizer)
 
@@ -311,7 +312,7 @@ class TMCLTrainer:
             )
             for key, head in self.heads.items():
                 head.set_weights(fresh[key].get_weights())
-        record = _json_value(record)
+        record = json_value(record)
         self.records.append(record)
         self._in_progress = False
         return record

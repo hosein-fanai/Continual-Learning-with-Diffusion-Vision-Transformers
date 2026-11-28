@@ -5,11 +5,11 @@
 [UNet_Generation_HPO_Runner.ipynb](UNet_Generation_HPO_Runner.ipynb) mirrors the
 DiT generation runner's persistent search, TensorBoard, pruning, recovery and
 fresh-seed confirmation workflow for the native convolutional UNet. Its opt-in
-`denoiser_v1` domain is defined in `common/unet_hpo.py`; the notebook documents
+`denoiser_v1` domain is defined in `common/hpo/unet_hpo.py`; the notebook documents
 all sampled and fixed controls. Existing generic UNet and DiT distributions
-remain unchanged. Deploy the matching `common/hpo.py`, `common/unet_hpo.py`,
-`common/dit_hpo_runner.py`, `common/dit_hpo_confirmation.py`,
-`common/unet_hpo_storage.py` and the matching shared storage/recovery helpers
+remain unchanged. Deploy the matching `common/hpo/hpo.py`, `common/hpo/unet_hpo.py`,
+`common/hpo/dit_hpo_runner.py`, `common/hpo/dit_hpo_confirmation.py`,
+`common/hpo/unet_hpo_storage.py` and the matching shared storage/recovery helpers
 with the notebook. The dedicated deployment contains all dependent packages.
 
 The domain covers seven 2–4-level width hierarchies, residual/bottleneck depths,
@@ -73,13 +73,13 @@ source remotely with `python files/notebooks/hpo/support/generate_unet_runner.py
 The generator reuses maintained DiT control cells and does not start a study.
 
 These notebooks are thin, reproducible entry points to the shared
-`common.hpo` API. Each notebook explains one supported model/task
+`common.hpo.hpo` API. Each notebook explains one supported model/task
 pair, exposes the same editable constants, displays its constrained search
 space, runs the study, and reports the best trial or Pareto front. Outputs are
 initially empty. Generate the 24 notebooks from the maintained template with
 `python files/notebooks/hpo/generate_notebooks.py`; the generated task directories
 are local artifacts. The generator embeds the shared runtime setup before
-importing `common.hpo`.
+importing `common.hpo.hpo`.
 
 Current studies use search-space version 14 and seal training-semantics
 version 5. Search version 14 names transformer stochastic depth and classifier-head
@@ -186,7 +186,7 @@ The profile searches strategy, conditional replay budgets/exposures, selection,
 candidate multiplication, surprise weighting, generation steps/CFG/eta,
 batch/optimizer/learning rate/weight decay/clipping, classifier training noise
 and unconditional-label probability. Diffusion horizon/schedule and graph
-architecture remain fixed. `common.dit_continual_hpo.SEARCH_SPACE` is the
+architecture remain fixed. `common.hpo.dit_continual_hpo.SEARCH_SPACE` is the
 authoritative distribution table displayed by the notebook. Unsupported
 architecture overrides fail explicitly.
 
@@ -212,8 +212,8 @@ benchmark ran. Commands, limitations and logs are in the
 ## DiT generation campaign runner
 
 `DiT_Generation_HPO_Runner.ipynb` is a maintained runner for standalone
-`diffusion_transformer` generation, using `common.dit_hpo_runner` and the public
-`common.hpo.run_hpo` API. The generic notebook generator does not replace it.
+`diffusion_transformer` generation, using `common.hpo.dit_hpo_runner` and the public
+`common.hpo.hpo.run_hpo` API. The generic notebook generator does not replace it.
 
 The supplied three-H100 container targets `GPU_IDS=[0,1,2]` and 51 total search
 workers (17 per GPU), with `WORKER_GPU_MEMORY_LIMIT_MB=3584` (3.5 GiB)
@@ -799,7 +799,7 @@ confirmations. These are tuning results, not an untouched generalization estimat
 The archive-informed space retains widths64/128/256, generator depths4/6/8,
 classifier depths2/4/6/8, batch32/64/128, readout/noise/loss/regularization choices
 and native feature/local/cross-attention routes. The complete23-distribution table
-is in the notebook and [profile source](../../../common/dit_classifier_hpo.py).
+is in the notebook and [profile source](../../../common/hpo/dit_classifier_hpo.py).
 Copies37–42 and the later classifier archives motivated the capacity, corruption
 and CE axes; Copies48/49/64/66/71/75/76/80/90/95/97 motivated feature routing,
 readout, conditioning and regularization. Saved adaptive comparisons and KD runs
@@ -845,8 +845,8 @@ ownership, memory, checkout and TensorFlow2.20.0/Keras3.11.2. In a separate proc
 and isolated checkout, start with remote CPU checks (`CUDA_VISIBLE_DEVICES=-1`):
 
 ```bash
-python -m unittest common.tests.test_dit_classifier_profile common.tests.test_dit_classifier_hpo_dispatch common.tests.test_dit_classifier_runner
-python -m unittest common.tests.test_dit_hpo_runner common.tests.test_dit_hpo_confirmation common.tests.test_joint_hpo_profile common.tests.test_source_contracts
+python -m unittest common.hpo.tests.test_dit_classifier_profile common.hpo.tests.test_dit_classifier_hpo_dispatch common.hpo.tests.test_dit_classifier_runner
+python -m unittest common.hpo.tests.test_dit_hpo_runner common.hpo.tests.test_dit_hpo_confirmation common.hpo.tests.test_joint_hpo_profile common.tests.test_source_contracts
 ```
 
 Then use coordinated admission for a bounded largest-model, batch128, full

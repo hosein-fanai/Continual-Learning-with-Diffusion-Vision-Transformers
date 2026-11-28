@@ -58,7 +58,8 @@ def source_files(root: str | Path = SOURCE_ROOT, additional_packages: tuple[str,
         if not directory.is_dir():
             raise ValueError(f"Missing required source package: {package}.")
         for parent, directories, names in os.walk(directory):
-            directories[:] = sorted(name for name in directories if name not in excluded)
+            directories[:] = sorted(name for name in directories if name not in excluded
+                                    and not (Path(parent) == root / "semantic_consolidation" and name == "old"))
             for name in sorted(names):
                 path = Path(parent) / name
                 # Bind production Python while keeping the repository test runner outside training identity.

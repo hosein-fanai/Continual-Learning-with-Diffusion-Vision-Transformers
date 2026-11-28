@@ -89,9 +89,9 @@ def run_case(request: dict[str, Any], case: dict[str, Any]) -> dict[str, Any]:
     import tensorflow as tf
 
     from common.config import save_config
-    from common.hpo import _build_trial_config
+    from common.hpo.hpo import _build_trial_config
     from common.model import get_model
-    from common.unet_hpo import SEARCH_SPACE_OVERRIDES
+    from common.hpo.unet_hpo import SEARCH_SPACE_OVERRIDES
 
 
     # Framework package metadata and actual imported implementations must agree.
@@ -175,7 +175,7 @@ def worker(request_path: Path) -> None:
     if hashlib.sha256(Path(__file__).read_bytes()).hexdigest() != request["helper_sha256"]:
         raise RuntimeError("The UNet smoke helper changed between parent and worker.")
 
-    from common.dit_hpo_remote import managed_worker
+    from common.hpo.dit_hpo_remote import managed_worker
 
 
     result = {"status": "RUNNING", "gpu_id": request["gpu_id"], "cases": []}
@@ -203,7 +203,7 @@ def run_check(arguments: argparse.Namespace) -> dict[str, Any]:
     sys.path.insert(0, str(root))
     os.chdir(root)
 
-    from common.dit_hpo_remote import inspect_remote, launch_worker
+    from common.hpo.dit_hpo_remote import inspect_remote, launch_worker
 
 
     # Refuse to overwrite completed or interrupted validation evidence.

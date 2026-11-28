@@ -21,13 +21,32 @@ from __future__ import annotations
 import numpy as np
 import tensorflow as tf
 
-from common.gradients import apply_policy_gradients
 from common.keras_compat import format_variable_name
 from common.runtime import derive_seed
 from semantic_consolidation.augmentation import acquisition_augmentation, consolidation_views
 from semantic_consolidation.objectives import (
     multiview_barlow_loss, orthogonal_projection_loss, state_invariance_loss
 )
+
+
+def _clip_gradients(gradients: list[tf.Tensor | tf.IndexedSlices | None], 
+                    max_norm: float | None) -> tuple[list[tf.Tensor | None], tf.Tensor]:
+    """Clip the complete phase gradient once, before splitting optimizer groups.
+
+    The reference uses the L2 norm of all connected parameter gradients and
+    ``min(1, max_norm / (norm + 1e-6))``. Repeated sparse indices must first
+    sum into their parameter gradient, as in the dense PyTorch embedding
+    path. TMCLAdamW already uses dense gradients for this float32 DiT route.
+    ``None`` disables clipping; disconnected parameters retain their marker.
+    """
+
+    dense = [None if value is None else tf.convert_to_tensor(value) for value in gradients]
+    norm = tf.linalg.global_norm([value for value in dense if value is not None])
+    # An explicit ablation disables only the clipping operation.
+    if max_norm is None:
+        return dense, norm
+    coefficient = tf.minimum(1., tf.cast(max_norm, norm.dtype) / (norm + 1e-6))
+    return [None if value is None else value * tf.cast(coefficient, value.dtype) for value in dense], norm
 
 
 @tf.keras.utils.register_keras_serializable(package="SemanticConsolidation")
@@ -445,7 +464,7 @@ class TMCLPhase(tf.keras.Model):
         si_loss = tf.constant(0., tf.float32)
         opl_loss = tf.constant(0., tf.float32)
         gate_counts: dict[int, int] = {}
-        with tf.GradientTape(persistent=separate_mi or separate_si, watch_accessed_variables=False) as tape:
+        with tf.GradientTape(watch_accessed_variables=False) as tape:
             tape.watch([variable if isinstance(variable, tf.Variable) else variable.value for variable in variables])
             # Acquisition differentiates through the frozen encoder into its active internal gate.
             if self.phase == "acquisition":
@@ -494,20 +513,33 @@ class TMCLPhase(tf.keras.Model):
                 loss = (self.settings.vi_weight * vi_loss + self.settings.mi_weight * mi_loss
                         + self.settings.si_weight * si_loss)
             tf.debugging.assert_all_finite(loss, "Nonfinite TMCL objective.")
+        gradients, gradient_norm = _clip_gradients(
+            tape.gradient(loss, variables), self.settings.gradient_clip_norm
+        )
+        del tape
+        gradient_by_id = {id(variable): gradient for variable, gradient in zip(variables, gradients)}
+        groups = [(optimizer, primary_variables)]
+        # Separate Adam clocks do not imply separate gradient clipping norms.
+        if separate_mi:
+            groups.append((self.mi_optimizer, mi_variables))
+        # SI participates in the same global norm whenever its objective is active.
+        if separate_si:
+            groups.append((self.si_optimizer, si_variables))
+        updates = [(current_optimizer, [(gradient_by_id[id(variable)], variable) for variable in selected])
+                   for current_optimizer, selected in groups if selected]
+        # Validate every group before optimizer parameter or moment updates.
+        if any(all(gradient is None for gradient, _ in pairs) for _, pairs in updates):
+            raise ValueError("The loss is disconnected from every selected variable in an optimizer group.")
         # Decay only the selected class; optimizer-level scalar decay must remain zero.
         if self.phase == "acquisition":
             learning_rate = tf.cast(optimizer.learning_rate, tf.float32)
             for variable in variables:
                 # Released task_modulations.py stores residual gain; AdamW decays that parameter.
                 variable.assign_sub(tf.cast(learning_rate * self.gate_decay, variable.dtype) * variable)
-        pairs = apply_policy_gradients(tape, optimizer, loss, primary_variables)
-        # Both derivatives refer to the same recorded forward, with independent Adam counters.
-        if separate_mi:
-            pairs += apply_policy_gradients(tape, self.mi_optimizer, loss, mi_variables)
-        # SI has independent first-use bias correction beginning with its first target session.
-        if separate_si:
-            pairs += apply_policy_gradients(tape, self.si_optimizer, loss, si_variables)
-        del tape
+        pairs = []
+        for current_optimizer, group_pairs in updates:
+            current_optimizer.apply_gradients(group_pairs)
+            pairs.extend((gradient, variable) for gradient, variable in group_pairs if gradient is not None)
         self.updated_names.update(format_variable_name(variable) for _, variable in pairs)
         self.step_number += 1
         self.example_draws += len(images)
@@ -523,6 +555,7 @@ class TMCLPhase(tf.keras.Model):
             "loss": float(loss.numpy()), "vi": float(vi_loss.numpy()), 
             "mi": float(mi_loss.numpy()), "si": float(si_loss.numpy()), "opl": float(opl_loss.numpy()), 
             "modulation_draw_counts": gate_counts, 
+            "gradient_norm_before_clip": float(gradient_norm.numpy()), 
             "rejected_acquisition_batches": self.rejected_acquisition_batches
         })
         return {metric.name: metric.result() for metric in self.metrics}

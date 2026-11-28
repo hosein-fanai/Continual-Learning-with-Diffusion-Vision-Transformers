@@ -5,7 +5,7 @@ is the output directory and defaults to this generator's directory. SOURCE_ROOT
 anchors checkout imports and the canonical bootstrap independently of output.
 Builders return nbformat-4 dictionaries with
 Python source and markdown. They do not execute the generated experiments.
-The main function verifies NOTEBOOKS against common.hpo.SEARCH_SPACES and
+The main function verifies NOTEBOOKS against common.hpo.hpo.SEARCH_SPACES and
 writes one notebook per entry, replacing existing files at those paths.
 
 Generated experiments use CIFAR10, 30 trials, seed 42, and files/results/hpo by
@@ -259,7 +259,7 @@ def make_notebook(task: str, model: str,
 
     Args:
         task (str): HPO task key interpolated into the setup cell and heading.
-        model (str): Model key accepted for that task by common.hpo.SEARCH_SPACES.
+        model (str): Model key accepted for that task by common.hpo.hpo.SEARCH_SPACES.
         epochs (int): Requested training epochs per trial, inserted as Python code.
         rationale (str): Markdown explanation passed to the overview builder.
 
@@ -286,7 +286,7 @@ objectives expose the Pareto set; a single objective exposes its best scalar
 value and parameters. Defining the setup does not itself launch training.
 """
 
-from common.hpo import SEARCH_SPACES, run_hpo
+from common.hpo.hpo import SEARCH_SPACES, run_hpo
 
 
 TASK = "{task}"
@@ -368,7 +368,7 @@ def main() -> None:
     # Direct script execution also needs the checkout root for project imports.
     if str(SOURCE_ROOT) not in sys.path:
         sys.path.insert(0, str(SOURCE_ROOT))
-    from common.hpo import SEARCH_SPACES
+    from common.hpo.hpo import SEARCH_SPACES
 
 
     declared = {

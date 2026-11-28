@@ -10,7 +10,7 @@ This TensorFlow 2.20 / Keras 3 research codebase combines two related workflows:
 
 The [component map](#project-component-map) explains ownership, cross-component tensor
 contracts, and every maintained production module. The
-[compatibility guide](compatibility_migration.md) describes supported
+[shared orchestration guide](common/README.md) describes supported
 growth and recovery boundaries.
 
 The code is organized as importable research modules rather than a published
@@ -54,7 +54,7 @@ Keras models as their canonical Python classes.
 Open the notebook, connect to a **GPU** runtime, then choose **Runtime > Run all**.
 The first cell downloads the repository if needed and prepares TensorFlow 2.20.0
 and Keras 3.11.2 before importing the project. An existing checkout is reused.
-Each maintained thesis notebook has its own Colab button.
+Maintained notebook launch links load their corresponding files from GitHub.
 
 All notebooks use a small loader for the shared [files/notebooks/init.py](files/notebooks/init.py).
 It reuses local source or downloads missing source using the canonical GitHub name,
@@ -66,8 +66,8 @@ select a GPU, then Run all. Missing source is downloaded under `/kaggle/working`
 Binder has a CPU build configuration for small checks. For other compatible
 hosted Jupyter services, set `RUNTIME = "hosted"` and select `CUDA` in the first cell.
 
-See the [hosted runtime guide](files/notebooks/thesis/README.md#hosted-runtimes) for
-provider setup, saved results, and the test-informed benchmark campaign's prerequisites.
+See the [initializer guide](files/notebooks/INITIALIZATION.md) for
+provider setup and the [notebook guide](files/notebooks/README.md) for examples.
 
 ### Local environment
 
@@ -93,7 +93,7 @@ and the [common API guide](common/README.md) for supported checkpoint recovery.
 
 GPU memory growth is configured by the container. After preparing dependencies,
 call `common.utils.init()` to set the working directory to the checkout root, add
-the root and thesis helpers to the import path, and import TensorFlow. See the
+the root and `files/notebooks` to the import path, and import TensorFlow. See the
 [local initialization example](common/README.md#local-initialization).
 Project hierarchy names use `__`; `get_variables_names()` and
 `common.keras_compat.format_variable_name()` display full variable paths using
@@ -349,14 +349,14 @@ Semantic consolidation tests:
 docker exec -w /workspace tf_env_220 /usr/bin/python -m unittest discover -s semantic_consolidation/tests
 ~~~
 
-Complete source-contract and embedded model self-test registry; this can be
-substantial work:
+Complete source-contract checks, model registry and every maintained `tests`
+directory; this can be substantial work:
 
 ~~~powershell
 docker exec -w /workspace tf_env_220 /usr/bin/python common/test.py
 ~~~
 
-See [compatibility notes](compatibility_migration.md) for remaining limitations.
+See the [validation guide](#validation) for test commands and coverage checks.
 Keep Python assertions enabled when running these tests.
 
 ### 8. Use the spare port 8080
@@ -583,7 +583,7 @@ The public orchestration surface is intentionally small:
 | Reporting | `common.train.report(config, history, model, trainset, valset)` |
 | All stages | `common.train.main(config)` |
 | Continual learning | `common.learner.continually_learn(config)` |
-| HPO | `common.hpo.run_hpo(...)` |
+| HPO | `common.hpo.hpo.run_hpo(...)` |
 
 See [`common/README.md`](common/README.md) for the concise API guide. Exact
 configuration fields and compatibility keywords remain documented in the
@@ -623,7 +623,7 @@ trainer; the default `"fit"` path is unchanged.
 The HPO runner exposes the supported search spaces through one API:
 
 ```python
-from common.hpo import SEARCH_SPACES, run_hpo
+from common.hpo.hpo import SEARCH_SPACES, run_hpo
 
 
 study = run_hpo(
@@ -817,31 +817,44 @@ see
 
 ## Semantic consolidation
 
-The selected research direction is TMCL-inspired semantic consolidation on a
-JDCL-inspired joint diffusion classifier. `semantic_consolidation` connects to
-the shared configuration, learner, generated replay, and reporting code.
+`TMCLTrainer` implements task-modulated contrastive representation learning with
+the native DiT classifier backbone. It receives clean images at timestep zero
+with the CFG null condition; class IDs select modulation banks rather than
+class-conditioning inputs.
 
-1. **Joint learning** updates the generator and classifier using current
-   examples and the configured replay/distillation objectives.
-2. **Acquisition** learns bounded affine semantic modulations while keeping
-   the acquired backbone fixed.
-3. **Consolidation** transfers stopped, modulated target representations into
-   the ordinary classifier. Deployment uses the unmodulated classifier without
-   labels or task identity.
+1. **Pretraining** learns view-invariant representations with multiview Barlow loss.
+2. **Acquisition** learns class-specific affine modulations inside attention and
+   MLP layers while the encoder stays fixed.
+3. **Consolidation** updates the representation using ordinary views and stopped,
+   modulated outputs of the current encoder. Optional state invariance compares
+   with the preceding frozen model.
 
-The implementation is an adaptation: its supervised objectives, modulation
-locations, generated replay, and phase ordering differ from the source papers.
-Passing implementation tests establishes mechanics, not improved accuracy or
-biological validity. See the [semantic module guide](semantic_consolidation/README.md)
-and [scientific basis](semantic_consolidation/SCIENTIFIC_BASIS.md) for the exact
-objectives, supported configurations, controls, and claim boundaries.
+The shared YAML API exposes `semantic_consolidation.enabled` (default `false`)
+and `method` (default `hybrid`). Enabled `hybrid` adds a current-real-image TMCL
+session after each ordinary continual task, preserving its configured replay and
+distillation. Evaluation and the next teacher snapshot follow consolidation.
+Hybrid uses a fixed full-vocabulary head and saves ordinary and semantic state
+together at completed task boundaries.
+
+`standalone` runs only TMCL representation phases and separate frozen linear/kNN
+readouts. Its probes use all scheduled-class training labels, including future
+classes; they are distinct from hybrid's native classifier evaluation. The YAML
+path supports compatible CIFAR-10/100 RGB DiT CLF V1/V2 models with float32, CFG
+and raw weights without EMA. Recovery is at completed task/session boundaries.
+
+This is a DiT/TensorFlow adaptation; hybrid is an additional experiment method.
+Passing implementation tests does not establish reproduction of the paper's
+ConViT benchmarks or improved retention. See the
+[semantic API introduction](semantic_consolidation/README.md),
+[mathematical and implementation guide](semantic_consolidation/TMCL.md), and
+[single-YAML recipes](files/configs/EXPERIMENTS.md#optional-semantic-consolidation).
 
 ## Directory guide
 
 Project artifacts live under `files/`: `configs/`, `data/`, `gifs/`, `models/`,
 `notebooks/`, `others/`, `results/`, and `thesis/`. Run command examples from the repository
-root. Notebook examples and thesis workflows live in `files/notebooks/`; source
-directories such as `diffusion/models/` and `semantic_consolidation/configs/`
+root. Notebook examples and HPO runners live in `files/notebooks/`; source
+directories such as `diffusion/models/` and `semantic_consolidation/`
 remain separate.
 Frozen campaigns bind source-file hashes; reproducing them requires the matching source.
 
@@ -859,7 +872,7 @@ Frozen campaigns bind source-file hashes; reproducing them requires the matching
 - [`files/others/`](files/others/): supporting research figures and reference material.
 - [`files/results/`](files/results/README.md): generated run artifacts and reports.
 - [`files/thesis/`](files/thesis/): thesis drafts, references, and source documents.
-- [`semantic_consolidation/`](semantic_consolidation/README.md): semantic modulation experiments.
+- [`semantic_consolidation/`](semantic_consolidation/README.md): native DiT TMCL phases, frozen readouts, and standalone/hybrid experiment integration.
 
 Maintained Python sources require module, class, and callable docstrings,
 parameter and return annotations, and comments explaining conditional branches.
@@ -872,7 +885,7 @@ This section describes how the maintained TensorFlow implementation fits togethe
 Start experiments through the shared orchestration APIs so label conventions,
 preprocessing, optimizer ownership, reporting, and recovery stay aligned.
 See [configuration-driven experiments](#configuration-driven-experiments) for
-examples and the [compatibility guide](compatibility_migration.md) for supported boundaries.
+examples and the [shared orchestration guide](common/README.md) for supported boundaries.
 
 ### 🧭 Experiment flow
 
@@ -910,11 +923,11 @@ rewriting the identity of earlier measurements.
 ```mermaid
 flowchart LR
     accTitle: Continual task boundary ownership
-    accDescr: Each task expands the vocabulary, prepares current and replay examples, trains with independent teachers, runs optional semantic phases, evaluates seen classes, and commits recoverable state.
+    accDescr: Ordinary continual tasks prepare current and replay examples, train with independent teachers, optionally run post-task hybrid TMCL on current real images, evaluate seen classes, and commit recoverable state. Hybrid keeps a fixed full vocabulary.
     schedule[Resolved task schedule] --> boundary[Class and teacher boundary]
     boundary --> pool[Current and replay pool]
     pool --> fit[Joint training]
-    fit --> semantic[Optional semantic phases]
+    fit --> semantic[TMCL when hybrid is enabled]
     semantic --> evaluate[Seen-class evaluation]
     evaluate --> commit[Committed checkpoint]
     commit --> boundary
@@ -923,11 +936,13 @@ flowchart LR
 The learner owns original-to-dense label mappings, completed-task teachers,
 replay exposure, task results, and checkpoints. Diffusion wrappers own noisy
 inputs, losses, gradients, EMA, sampling, and their random streams. Raw networks
-own tensor transformations and feature/head routing. Semantic controllers attach
-to existing learner boundaries, acquire class-specific modulations with frozen
-base representations, then transfer targets into the deployed classifier.
-The scientific objective definitions and adaptations are documented in
-[SCIENTIFIC_BASIS](semantic_consolidation/SCIENTIFIC_BASIS.md).
+own tensor transformations and feature/head routing. Enabled hybrid TMCL uses
+`HybridTMCL` at completed ordinary fits, with current real images and separate
+semantic optimizers. Its fixed full-vocabulary geometry preserves those optimizer
+moments across tasks. `TMCLTrainer` owns acquisition, consolidation and optional
+state invariance. Standalone TMCL instead uses its own session loop and frozen
+readouts, without ordinary replay/distillation fitting. The objectives and
+adaptations are documented in [TMCL.md](semantic_consolidation/TMCL.md).
 
 ### 📐 Contracts between components
 
@@ -941,7 +956,7 @@ The scientific objective definitions and adaptations are documented in
 | Randomness | Global initialization, named sampling/corruption streams, dataset shuffling, and replay selection are separate concerns. Seeded report contexts restore owned counters; seeded results also depend on batching and model configuration. |
 | Growth | Wrapper reconstruction owns class expansion; supported persistent depth growth goes through the stage container and wrapper optimizer/EMA refresh. Raw post-build variable creation is not interchangeable with these APIs. |
 | Recovery | A weight file is insufficient for exact training continuation. Native checkpoints authenticate topology, task schedule, replay, optimizer, RNG, callbacks and external payloads before restoration. |
-| History | Shared fitting retains observed per-metric epochs through ordinary, progressive and V2 histories. Scheduled semantic block histories own their dense coordinates and NaN gaps. Explicit coordinates are needed after raw sparse-history serialization; observer state is recoverable. |
+| History | Shared fitting retains observed per-metric epochs through ordinary, progressive and V2 histories. TMCL records its representation phases separately; hybrid attaches completed semantic session records to the continual task state. |
 | Measurements | Accuracy matrices use completed training tasks as rows and evaluated tasks as columns. Missing scores remain unavailable. Aggregate forgetting is signed as documented; complete independent streams are the paired analysis units. |
 | Test reuse | Explicit official-test validation is recorded as such and is not an independent held-out test estimate. Frozen designs bind their data split and executable source before execution. |
 
@@ -961,7 +976,7 @@ consistent with the actual source rather than inventing a second API.
 | [autoencoder/variational_autoencoder.py](autoencoder/variational_autoencoder.py) | Dense variational autoencoder with optional class conditioning and replay. |
 | [common/argument_saver.py](common/argument_saver.py) | Keras serialization mixins that retain constructor arguments. |
 | [common/callbacks/decoder_accuracy.py](common/callbacks/decoder_accuracy.py) | Epoch callback for measuring the class fidelity of VAE generations. |
-| [common/callbacks/hpo_guard.py](common/callbacks/hpo_guard.py) | Stop numerically divergent fits without ranking finite HPO candidates. |
+| [common/hpo/callbacks/hpo_guard.py](common/hpo/callbacks/hpo_guard.py) | Stop numerically divergent fits without ranking finite HPO candidates. |
 | [common/callbacks/lr_logger.py](common/callbacks/lr_logger.py) | Record an optimizer's effective learning rate in Keras epoch logs. |
 | [common/callbacks/plateau_lr.py](common/callbacks/plateau_lr.py) | Plateau controls for mutable rates and a monotonically advancing cosine clock. |
 | [common/config.py](common/config.py) | Typed experiment configuration, schedule resolution, and safe YAML persistence. |
@@ -970,10 +985,10 @@ consistent with the actual source rather than inventing a second API.
 | [common/dataloader.py](common/dataloader.py) | MNIST/CIFAR loading, preprocessing, limiting, and TensorFlow dataset helpers. |
 | [common/experiment.py](common/experiment.py) | Define reproducible paired-stream experiments and analyze final run outcomes. |
 | [common/gradients.py](common/gradients.py) | Apply policy-aware gradients in custom TensorFlow training steps. |
-| [common/hpo.py](common/hpo.py) | Persistent Optuna optimization through the shared Config training pipeline. |
-| [common/hpo_process.py](common/hpo_process.py) | Small process and lock helpers for a single Optuna coordinator. |
-| [common/hpo_profiles.py](common/hpo_profiles.py) | Explicit, bounded recipes layered on the common HPO configuration API. |
-| [common/hpo_worker.py](common/hpo_worker.py) | Train one saved HPO configuration in a fresh TensorFlow process. |
+| [common/hpo/hpo.py](common/hpo/hpo.py) | Persistent Optuna optimization through the shared Config training pipeline. |
+| [common/hpo/hpo_process.py](common/hpo/hpo_process.py) | Small process and lock helpers for a single Optuna coordinator. |
+| [common/hpo/hpo_profiles.py](common/hpo/hpo_profiles.py) | Explicit, bounded recipes layered on the common HPO configuration API. |
+| [common/hpo/hpo_worker.py](common/hpo/hpo_worker.py) | Train one saved HPO configuration in a fresh TensorFlow process. |
 | [common/keras_compat.py](common/keras_compat.py) | Small Keras 3 bridges shared by project models and diagnostics. |
 | [common/keras_registry.py](common/keras_registry.py) | Register lazy and canonical Keras custom objects for project deserialization. |
 | [common/learner.py](common/learner.py) | Class-incremental experiment orchestration shared by Config and HPO APIs. |
@@ -989,7 +1004,7 @@ consistent with the actual source rather than inventing a second API.
 | [common/runtime.py](common/runtime.py) | Process-wide reproducibility and numeric-policy setup for experiments. |
 | [common/study_artifacts.py](common/study_artifacts.py) | Source and completed-run integrity shared by the ordinary research studies. |
 | [common/tensor_inventory.py](common/tensor_inventory.py) | Count shared live tensor payloads without importing an experimental route. |
-| [common/test.py](common/test.py) | Repository self-test registry and Python source contract inspection. |
+| [common/test.py](common/test.py) | Discover and run maintained test directories, audit registered classes, and enforce Python source contracts. |
 | [common/train.py](common/train.py) | Orchestrate Config/direct-mode dataset loading, training, and reporting. |
 | [common/utils.py](common/utils.py) | Initialize notebook paths, plot outputs, extract features, and persist samples. |
 | [common/validation.py](common/validation.py) | Provide optimization-invariant assertion semantics for project invariants. |
@@ -1036,49 +1051,33 @@ consistent with the actual source rather than inventing a second API.
 | [files/notebooks/hpo/generate_notebooks.py](files/notebooks/hpo/generate_notebooks.py) | Build the task/model matrix of thin configuration-driven HPO notebooks. |
 | [files/notebooks/init.py](files/notebooks/init.py) | Shared checkout and runtime setup for standalone repository notebooks. |
 | [files/notebooks/setup_cell.py](files/notebooks/setup_cell.py) | Prepare a notebook checkout and runtime before importing scientific packages. |
-| [files/notebooks/thesis/bootstrap.py](files/notebooks/thesis/bootstrap.py) | Prepare a hosted notebook before importing TensorFlow or project modules. |
-| [files/notebooks/thesis/completion.py](files/notebooks/thesis/completion.py) | Validate and recover completion bookkeeping using saved native evidence only. |
-| [files/notebooks/thesis/development.py](files/notebooks/thesis/development.py) | Small saved-only validation review of one stream; no training or prediction. |
-| [files/notebooks/thesis/init.py](files/notebooks/thesis/init.py) | Load shared notebook path setup when starting in this directory. |
-| [files/notebooks/thesis/presentation.py](files/notebooks/thesis/presentation.py) | Small notebook views of existing measurements; no training or prediction. |
-| [files/notebooks/thesis/reference_benchmarks.py](files/notebooks/thesis/reference_benchmarks.py) | Offline and naive references using the thesis DiT and native training APIs. |
-| [files/notebooks/thesis/results_package.py](files/notebooks/thesis/results_package.py) | Saved-only, stream-first evidence package for the minimum Route One chapter. |
-| [files/notebooks/thesis/workflow.py](files/notebooks/thesis/workflow.py) | Notebook staging of existing Route One APIs; no new training or metric logic. |
-| [semantic_consolidation/__init__.py](semantic_consolidation/__init__.py) | Isolated semantic modulation consolidation built on the common project APIs. |
-| [semantic_consolidation/__main__.py](semantic_consolidation/__main__.py) | Command-line entry point for complete route-one continual streams. |
+| [files/notebooks/bootstrap.py](files/notebooks/bootstrap.py) | Verify or prepare notebook runtime dependencies before importing TensorFlow or project modules. |
+| [semantic_consolidation/__init__.py](semantic_consolidation/__init__.py) | Public TMCL settings and lazy native trainer import. |
 | [semantic_consolidation/augmentation.py](semantic_consolidation/augmentation.py) | Stateless TensorFlow image augmentation from TMCL, Appendix A. |
-| [semantic_consolidation/config.py](semantic_consolidation/config.py) | Validated route-one controls layered on the project's ordinary Config API. |
-| [semantic_consolidation/controller.py](semantic_consolidation/controller.py) | Three-phase task-boundary orchestration and mechanism diagnostics. |
-| [semantic_consolidation/controls.py](semantic_consolidation/controls.py) | Materialize the existing mechanistic controls as executable paired runs. |
-| [semantic_consolidation/diagnostics.py](semantic_consolidation/diagnostics.py) | Bounded held-out probes; these measurements never participate in training. |
-| [semantic_consolidation/evaluate.py](semantic_consolidation/evaluate.py) | Evaluate a saved cognitive-route checkpoint without retraining. |
-| [semantic_consolidation/evaluation.py](semantic_consolidation/evaluation.py) | Fixed-checkpoint inference controls shared by both cognitive routes. |
-| [semantic_consolidation/experimental.py](semantic_consolidation/experimental.py) | Section 11 observation at existing route boundaries; no training objective. |
-| [semantic_consolidation/experimental_diagnostics.py](semantic_consolidation/experimental_diagnostics.py) | Section-11 held-out hidden probes and class-conditioned generated-memory audit. |
-| [semantic_consolidation/extensions.py](semantic_consolidation/extensions.py) | Integrate review section 10 at the two existing routes' sample/fit boundaries. |
-| [semantic_consolidation/fit_recovery.py](semantic_consolidation/fit_recovery.py) | Optional optimizer-step recovery using the existing compiled Keras training step. |
-| [semantic_consolidation/memory.py](semantic_consolidation/memory.py) | Temporary affine control and class-balanced sampling for route one. |
-| [semantic_consolidation/model.py](semantic_consolidation/model.py) | A fit-boundary adapter that retains the existing joint model and learner. |
-| [semantic_consolidation/objectives.py](semantic_consolidation/objectives.py) | Numerical objectives for semantic modulation acquisition and consolidation. |
-| [semantic_consolidation/phases.py](semantic_consolidation/phases.py) | Acquisition and consolidation using the platform's existing semantic head. |
-| [semantic_consolidation/provenance.py](semantic_consolidation/provenance.py) | Record executable source identity and the numerical runtime for thesis runs. |
-| [semantic_consolidation/recovery.py](semantic_consolidation/recovery.py) | Plain semantic checkpoint state encoded by the existing common serializer. |
-| [semantic_consolidation/replay_selection.py](semantic_consolidation/replay_selection.py) | Matched-view replay selection shared by the two optional thesis routes. |
-| [semantic_consolidation/runner.py](semantic_consolidation/runner.py) | End-to-end route-one execution through the shared project pipeline APIs. |
-| [semantic_consolidation/scheduling.py](semantic_consolidation/scheduling.py) | Budgeted current acquisition and replay phases using the existing fit API. |
-| [semantic_consolidation/study.py](semantic_consolidation/study.py) | Prepare, run, and analyze paired route-one streams with common.experiment. |
+| [semantic_consolidation/experiment.py](semantic_consolidation/experiment.py) | Standalone single-config execution and post-task hybrid state/checkpoint ownership. |
+| [semantic_consolidation/experiment_config.py](semantic_consolidation/experiment_config.py) | Typed enablement, hybrid/standalone method, labelled subset and readout settings. |
+| [semantic_consolidation/objectives.py](semantic_consolidation/objectives.py) | OPL, multiview Barlow and optional state-invariance objectives. |
+| [semantic_consolidation/tmcl.py](semantic_consolidation/tmcl.py) | TMCL session orchestration and completed-session recovery. |
+| [semantic_consolidation/tmcl_adapter.py](semantic_consolidation/tmcl_adapter.py) | Native DiT block features and internal class-specific modulation banks. |
+| [semantic_consolidation/tmcl_config.py](semantic_consolidation/tmcl_config.py) | Representation, acquisition, consolidation and state-invariance phase settings. |
+| [semantic_consolidation/tmcl_evaluation.py](semantic_consolidation/tmcl_evaluation.py) | Frozen-feature linear and kNN readouts. |
+| [semantic_consolidation/tmcl_optimizers.py](semantic_consolidation/tmcl_optimizers.py) | Native AdamW bias correction/epsilon and SGD momentum matching the declared TMCL updates. |
+| [semantic_consolidation/tmcl_phases.py](semantic_consolidation/tmcl_phases.py) | Phase-specific objectives, heads, parameter selection and optimization loops. |
+| [semantic_consolidation/tmcl_state.py](semantic_consolidation/tmcl_state.py) | Authenticate trainer identity and serialize numerical state at session boundaries. |
 
 ### 🧪 Tests, notebooks, configuration and stored data
 
 | Area | Responsibility and validation scope |
 | --- | --- |
-| [common/tests](common/tests) | Data/configuration, training, replay/teachers, growth, precision, HPO, metrics, serialization, recovery, process and source-contract regressions. |
-| [semantic_consolidation/tests](semantic_consolidation/tests) | Objective numerics/gradients, phase ownership, memory, replay, schedules, saved-checkpoint inference, experimental controls and recovery. Truly optional absent research routes are skipped explicitly. |
-| [files/notebooks/thesis/tests](files/notebooks/thesis/tests) | Startup without premature framework imports, frozen recipes, stream leases/recovery, reference fits, artifact collection and campaign semantics. |
+| [common/tests](common/tests) | Data/configuration, training, replay/teachers, growth, precision, metrics, serialization, recovery, process and source-contract regressions. |
+| [common/hpo/tests](common/hpo/tests) | HPO search, workers, pruning, storage, recovery, admission and notebook-runner regressions. |
+| [semantic_consolidation/tests](semantic_consolidation/tests) | TMCL objectives/gradients, augmentation, DiT adapter, phase ownership, optimizers, readouts, trainer and checkpoint state. |
+| [files/notebooks/tests](files/notebooks/tests) | Notebook startup and shared initialization, runtime detection and dependency preparation. |
 | [autoencoder/tests](autoencoder/tests) | VAE input-boundary regression cases; embedded model self-tests are also registered in common/test.py. |
-| [common/test.py](common/test.py) | Static documentation/type/comment contracts plus explicit embedded class-self-test registry. Unit discovery and notebook validation are separate checks. |
-| [notebooks](files/notebooks/README.md) | Shared startup and example research workflows; [thesis notebooks](files/notebooks/thesis/README.md) orchestrate development, frozen benchmarks and collection. |
-| [files/configs](files/configs/README.md) | Ordinary YAML configurations consumed by common.config; semantic configs have their own adapter and typed settings. |
+| [diffusion/tests](diffusion/tests) | Separate model, layer, callback, metric and scheduler suites, also registered in common/test.py. |
+| [common/test.py](common/test.py) | Source contracts, registered-class coverage/embedded checks, and discovery of every maintained tests directory in separate processes. |
+| [notebooks](files/notebooks/README.md) | Shared initialization and example research workflows, including dedicated HPO runners. |
+| [files/configs](files/configs/README.md) | YAML configurations consumed by common.config, including generation, continual learning, TMCL and hybrid recipes. |
 | [files/data](files/data/README.md), [files/models](files/models/README.md), [files/results](files/results/README.md) | Data, trained state and measured artifacts. |
 | [requirements.txt](requirements.txt), [.devcontainer](.devcontainer/README.md), [Docker commands](#tensorflow-docker-command-guide) | Dependency pins, optional container setup and environment operation. An existing verified notebook container is reused for checks. |
 
@@ -1094,15 +1093,31 @@ TensorFlow environment:
 python common/test.py
 ```
 
-This command first enforces the source-wide documentation, type-annotation,
-and adjacent branch-comment contracts. It then discovers the
-maintained model and layer classes and runs every registered TensorFlow
-self-test. A missing class, an omitted self-test result, or any non-passing
-result makes the command fail.
+This command runs source contracts, registered-class coverage and embedded
+self-tests, then every maintained `tests` directory. Each phase runs in a separate
+Python process. A failure is reported without suppressing later directories;
+the final exit status is nonzero if any phase fails. Unittest reports actual
+test, error, failure and skip counts for each directory.
 
-Run the orchestration, HPO, recovery, and continual-learning regressions too:
+Discovery uses Git-tracked and nonignored Python files, including new unstaged
+tests. It loads `test*.py` modules by their qualified names, so tests under
+namespace packages do not need `__init__.py`. Nested test directories have
+disjoint ownership, and imported test fixture classes are not rerun. The class
+registry still verifies exact production coverage; its dedicated diffusion
+suites execute once through unittest.
+
+Inspect the inventory without importing TensorFlow, or run a focused selection:
 
 ```powershell
-python -m unittest discover -s common/tests -t .
-python -m unittest discover -s semantic_consolidation/tests
+python common/test.py --list
+python common/test.py --tests-only --directory common/hpo/tests
+python common/test.py --tests-only --directory diffusion/tests --directory semantic_consolidation/tests
 ```
+
+Omit `--directory` to select all discovered directories. `--tests-only` skips the
+source/registry phases; without it those checks remain enabled. `--exclude PATH`
+affects only static assessment and never removes runtime tests. The existing
+`common.test.run_project_self_tests()` API still runs the complete registered
+self-test collection with a source audit. Assertions must remain enabled;
+the command rejects `python -O` and `python -OO`.
+

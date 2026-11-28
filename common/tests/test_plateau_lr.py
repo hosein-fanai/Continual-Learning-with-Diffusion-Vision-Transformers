@@ -12,7 +12,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.callbacks.lr_logger import LrLogger
-from common.callbacks.hpo_guard import NonFiniteLossGuard
+from common.hpo.callbacks.hpo_guard import NonFiniteLossGuard
 from common.callbacks.plateau_lr import (
     OffsetCosineDecay, PlateauLearningRate, ValidationEnsembleAccuracy
 )

@@ -8,8 +8,17 @@ from unittest import mock
 import numpy as np
 import tensorflow as tf
 
+from diffusion.models.wrapper.diffusion_model import DiffusionModel
 from semantic_consolidation import augmentation as aug
-from semantic_consolidation.tests.test_evaluation import _Wrapper
+
+
+class _ScalingWrapper:
+    """Use native image-coordinate conversions without constructing a network."""
+
+    preprocess_type = "standardize"
+    dtype_policy = tf.keras.mixed_precision.Policy("float32")
+    preprocess = DiffusionModel.preprocess
+    postprocess = DiffusionModel.postprocess
 
 
 class AugmentationTests(unittest.TestCase):
@@ -18,7 +27,7 @@ class AugmentationTests(unittest.TestCase):
     def setUp(self) -> None:
         """Use the wrapper's public scaling methods without a trainable network."""
 
-        self.wrapper = _Wrapper()
+        self.wrapper = _ScalingWrapper()
 
     @staticmethod
     def _images(count: int = 4, height: int = 32, width: int = 32) -> tf.Tensor:

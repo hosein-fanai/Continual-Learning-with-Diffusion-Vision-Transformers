@@ -455,30 +455,6 @@ class CleanClassifierTrainingTests(unittest.TestCase):
                             self.assertEqual(recovered.clf_train_class_input_type, class_input)
                             self.assertEqual(recovered.mask_by_nulls, masked)
 
-    def test_semantic_adapter_preserves_inputs_live_weights_and_optimizer(self) -> None:
-        """Semantic adaptation preserves clean/null input and independent full-batch CE."""
-
-        from semantic_consolidation.model import adapt_model
-
-
-        wrapper = self.make_wrapper()
-        wrapper.train_step((self.images, self.labels))
-        before = wrapper.network.get_weights()
-        adapted = adapt_model(wrapper, controller=None)
-        self.assertIs(adapted.network, wrapper.network)
-        self.assertIs(adapted.optimizer, wrapper.optimizer)
-        self.assertEqual(adapted.clf_train_noisy_input_type, "clean")
-        self.assertEqual(adapted.clf_train_class_input_type, "null_class_only")
-        self.assertFalse(adapted.mask_by_nulls)
-        self.assertEqual(adapted.get_config()["clf_train_noisy_input_type"], "clean")
-        self.assertEqual(int(adapted.optimizer.iterations), 1)
-        for old, current in zip(before, adapted.network.get_weights()):
-            np.testing.assert_array_equal(old, current)
-        result = tf.function(adapted.train_step)((self.images, self.labels))
-        self.assertTrue(np.isfinite(float(result["classifier_loss"])))
-        self.assertEqual(int(adapted.optimizer.iterations), 2)
-
-
 # Support direct focused execution without running tests on import.
 if __name__ == "__main__":
     unittest.main()

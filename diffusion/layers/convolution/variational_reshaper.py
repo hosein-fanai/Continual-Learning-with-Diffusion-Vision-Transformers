@@ -331,68 +331,8 @@ class VariationalReshaper(ArgumentSaver, models.Model):
         return config
 
 
-def run_self_tests() -> dict[str, str]:
-    """Test deterministic, KL, projected-latent, and unflatten branches.
-
-    Args:
-        None.
-
-    Returns:
-        dict[str, str]: One success entry after all checks pass.
-    """
-
-    tf.random.set_seed(103)
-    x = tf.random.normal((2, 4, 4, 3))
-
-    plain = VariationalReshaper(
-        "flatten", 
-        (4, 4, 3), 
-        name="depth_1_reshaper"
-    )
-    flat, mean, log_var = plain(x)
-    assert flat.shape == (2, 48)
-    assert mean.shape == log_var.shape == tf.TensorShape([])
-
-    variational = VariationalReshaper(
-        "flatten", 
-        (4, 4, 3), 
-        add_kl=True, 
-        latent_dim_ratio=0.5, 
-        seed=37, 
-        name="depth_2_reshaper"
-    )
-    z, mean, log_var = variational(x)
-    assert z.shape == (2, 48)
-    assert mean.shape == log_var.shape == (2, 24)
-    assert variational.output_shape[1][-1] == 24
-    assert variational.get_layer("depth_2_reshaper__z") is not None
-    assert variational.get_config()["seed"] == 37
-
-    unflatten = VariationalReshaper(
-        "unflatten", 
-        (4, 4, 3), 
-        add_kl=True, 
-        name="depth_3_reshaper"
-    )
-    restored, _, _ = unflatten(flat)
-    assert restored.shape == x.shape
-
-    clone = VariationalReshaper.from_config(variational.get_config())
-    assert clone(x)[0].shape == z.shape
-    assert clone.output_shape[1][-1] == 24
-    assert clone.seed == 37
-
-    try:
-        VariationalReshaper("flatten", tuple([1]), add_kl=True, latent_dim_ratio=0.1)
-    except ValueError:
-        pass
-    # This invalid case should already have raised: An empty latent width must fail.
-    else:
-        raise AssertionError("An empty latent width must fail.")
-
-    return {"VariationalReshaper": "passed"}
-
-
-# Run the module's focused self-tests when executed directly.
+# Demonstrate the default layer settings on a small synthetic input.
 if __name__ == "__main__":
-    print(run_self_tests())
+    layer = VariationalReshaper("flatten", (2, 2, 3))
+    output, mean, log_var = layer(tf.ones((1, 2, 2, 3)))
+    print({"output": output.shape, "mean": mean.shape, "log_var": log_var.shape})

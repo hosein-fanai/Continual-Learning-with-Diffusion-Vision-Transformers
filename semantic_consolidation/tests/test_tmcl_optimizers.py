@@ -7,7 +7,7 @@ import unittest
 import numpy as np
 import tensorflow as tf
 
-from semantic_consolidation.tmcl_optimizers import TMCLAdamW, TMCLSGD
+from semantic_consolidation.tmcl_optimizers import TMCLAdamW, TMCLSGD, tmcl_weight_decay_exclusions
 
 
 def _reference(initial: np.ndarray, gradients: list[np.ndarray], rates: list[float], 
@@ -162,6 +162,83 @@ class TMCLAdamWTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "float32"):
             optimizer.build([tf.Variable([1.], dtype=tf.float64)])
         self.assertFalse(optimizer.built)
+
+
+class TMCLWeightDecayTests(unittest.TestCase):
+    """Check role-based decay on native attention, normalization and ordinary weights."""
+
+    def test_nested_attention_biases_and_multiaxis_normalization_receive_no_decay(self) -> None:
+        """Matrix-shaped biases/scales remain fixed while zero-gradient kernels decay."""
+
+        inputs = tf.keras.Input(shape=(3, 4))
+        attention = tf.keras.layers.MultiHeadAttention(num_heads=2, key_dim=2)
+        normalization = tf.keras.layers.LayerNormalization(axis=[1, 2])
+        projection = tf.keras.layers.Dense(4, name="bias_projection")
+        hidden = normalization(attention(inputs, inputs))
+        model = tf.keras.Model(inputs, projection(hidden), name="bias_container")
+        variables = list(model.trainable_variables)
+        biases = [layer.bias for layer in (
+            attention.query_dense, attention.key_dense, attention.value_dense, attention.output_dense, projection
+        )]
+        self.assertEqual(len(attention.query_dense.bias.shape), 2)
+        self.assertEqual(len(normalization.gamma.shape), 2)
+        expected_ids = {id(variable) for variable in biases + list(normalization.trainable_variables)}
+        excluded = tmcl_weight_decay_exclusions(variables, [model, attention])
+        self.assertEqual({id(variable) for variable in excluded}, expected_ids)
+        self.assertEqual(len(excluded), len(expected_ids))
+        optimizer = TMCLAdamW(learning_rate=0.1, weight_decay=0.2)
+        optimizer.exclude_from_weight_decay(var_list=excluded)
+        for variable in variables:
+            variable.assign(tf.ones_like(variable))
+        optimizer.apply_gradients([(tf.zeros_like(variable), variable) for variable in variables])
+        for variable in variables:
+            expected = np.ones(variable.shape, dtype=np.float32)
+            # A path containing 'bias' must not exempt that layer's actual kernel.
+            if id(variable) not in expected_ids:
+                expected *= 0.98
+            np.testing.assert_allclose(variable.numpy(), expected, rtol=1e-6, atol=0.)
+
+    def test_all_affine_normalization_families_and_subclasses_are_excluded(self) -> None:
+        """Native BN/GN/LN/RMS ownership works even with a nonstandard scale name."""
+
+        from semantic_consolidation.tmcl_phases import TMCLBatchNormalization
+
+
+        layers = [
+            tf.keras.layers.BatchNormalization(), tf.keras.layers.GroupNormalization(groups=2), 
+            tf.keras.layers.LayerNormalization(axis=[1, 2]), tf.keras.layers.RMSNormalization(axis=[1, 2]), 
+            TMCLBatchNormalization()
+        ]
+        for layer in layers:
+            layer.build((None, 3, 4))
+        variables = [variable for layer in layers for variable in layer.trainable_variables]
+        excluded = tmcl_weight_decay_exclusions(variables, layers)
+        self.assertGreater(len(excluded), 0)
+        self.assertEqual([id(variable) for variable in excluded], [id(variable) for variable in variables])
+
+    def test_ordinary_vectors_decay_and_exclusions_only_include_the_selected_group(self) -> None:
+        """Rank one alone is not an exemption, and shared roots never duplicate rows."""
+
+        layer = tf.keras.layers.Layer(name="ordinary")
+        scale = layer.add_weight(shape=tuple([3]), initializer="ones", name="scale")
+        bias = layer.add_weight(shape=(2, 3), initializer="ones", name="attention_bias")
+        other_bias = layer.add_weight(shape=tuple([3]), initializer="ones", name="unused_bias")
+        excluded = tmcl_weight_decay_exclusions([scale, bias, bias], [layer, layer])
+        self.assertEqual([id(variable) for variable in excluded], [id(bias)])
+        optimizer = TMCLAdamW(learning_rate=0.1, weight_decay=0.2)
+        optimizer.exclude_from_weight_decay(var_list=excluded)
+        optimizer.apply_gradients([(tf.zeros_like(scale), scale), (tf.zeros_like(bias), bias)])
+        np.testing.assert_allclose(scale.numpy(), np.full(3, 0.98), rtol=1e-6)
+        np.testing.assert_array_equal(bias.numpy(), np.ones((2, 3)))
+        np.testing.assert_array_equal(other_bias.numpy(), np.ones(3))
+
+    def test_missing_parameter_owner_fails_before_optimizer_configuration(self) -> None:
+        """A partial module list cannot silently misclassify normalization variables."""
+
+        layer = tf.keras.layers.LayerNormalization()
+        layer.build((None, 4))
+        with self.assertRaisesRegex(ValueError, "belong to the supplied Keras modules"):
+            tmcl_weight_decay_exclusions(list(layer.trainable_variables), [])
 
 
 class TMCLSGDTests(unittest.TestCase):

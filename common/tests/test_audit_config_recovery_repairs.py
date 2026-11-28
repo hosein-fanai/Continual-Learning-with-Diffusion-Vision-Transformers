@@ -7,9 +7,9 @@ import ml_dtypes
 import numpy as np
 
 from common.dataloader import _resolve_dataset_options
-from common.hpo import _build_trial_config
+from common.hpo.hpo import _build_trial_config
 from common.recovery import _array_recovery_descriptor
-from common.tests import test_hpo as hpo_fixtures
+from common.hpo.tests import test_hpo as hpo_fixtures
 
 
 class AuditConfigRecoveryRepairTests(unittest.TestCase):

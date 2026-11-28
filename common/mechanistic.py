@@ -12,6 +12,12 @@ import numpy as np
 from collections.abc import Sequence
 
 
+_GLOBAL_SCORED_REPLAY = frozenset({"confidence", "surprise", "confidence_surprise"})
+BALANCED_SCORED_REPLAY = frozenset("balanced_" + score for score in _GLOBAL_SCORED_REPLAY)
+SCORED_REPLAY = _GLOBAL_SCORED_REPLAY | BALANCED_SCORED_REPLAY
+REPLAY_SELECTIONS = SCORED_REPLAY | {"all", "uniform", "random"}
+
+
 def _label_ids(
     labels: np.ndarray | Sequence[int], 
     class_num: int | None = None
@@ -299,12 +305,14 @@ def class_centroid_drift(
 def _balanced_indices(
     labels: np.ndarray, 
     budget: int, 
-    rng: np.random.Generator
+    rng: np.random.Generator, 
+    ranked: np.ndarray | None = None
 ) -> np.ndarray:
     """Select a near-equal number of candidate indices from every class.
 
-    Shuffle candidates independently within each class, then consume one per
-    class per round in a seeded random class order. Exhausted classes are skipped;
+    Consume one candidate per class per round in seeded random class order.
+    A supplied ranking orders each class's queue. Otherwise each queue is shuffled.
+    Exhausted classes are skipped;
     a partial final round therefore does not systematically favor lower class IDs.
     The local generator advances, while labels remain unchanged.
 
@@ -313,6 +321,8 @@ def _balanced_indices(
         budget (int): Nonnegative maximum number of indices to return. Zero
             returns an empty array; a budget beyond available rows returns all.
         rng (numpy.random.Generator): Local generator used to randomize ties.
+        ranked (numpy.ndarray | None): All candidate indices best-first after tie
+            breaking. None retains the historical uniform random selection.
 
     Returns:
         numpy.ndarray: Unique ``int64`` candidate indices in selection order,
@@ -322,8 +332,10 @@ def _balanced_indices(
         None.
     """
 
+    ranked_labels = None if ranked is None else labels[ranked]
     queues = {
-        int(class_id): list(rng.permutation(np.flatnonzero(labels == class_id)))
+        int(class_id): list(rng.permutation(np.flatnonzero(labels == class_id))) if ranked is None
+        else list(ranked[ranked_labels == class_id][::-1])
         for class_id in rng.permutation(np.unique(labels))
     }
 
@@ -357,7 +369,10 @@ def select_replay_candidates(
     ``confidence`` keeps the most confidently recognized candidates;
     ``surprise`` keeps the largest teacher NLL; and
     ``confidence_surprise`` ranks a weighted sum of standardized confidence and
-    surprise. ``uniform`` is class-balanced, while ``random`` is the matched
+    surprise. Prefixing a score with ``balanced_`` applies the same scores within
+    a round-robin quota over the requested conditioning labels. Remainder slots
+    use a seeded class order and unfilled quotas pass to classes with candidates.
+    ``uniform`` is class-balanced, while ``random`` is the matched
     uninformative control. ``all`` preserves candidate order and is the legacy
     no-gating behavior.
 
@@ -368,7 +383,8 @@ def select_replay_candidates(
             ``[N, 1]`` labels or multi-column one-hot conditioning labels.
         budget (int): Nonnegative maximum selected example count.
         strategy (str): ``all``, ``uniform``, ``random``, ``confidence``,
-            ``surprise``, or ``confidence_surprise``.
+            ``surprise``, ``confidence_surprise``, or a ``balanced_`` variant
+            of those three scored strategies.
             Defaults to ``'all'``.
         probabilities (numpy.ndarray | None): Teacher probabilities required by
             confidence/surprise strategies, shaped ``[N, classes]`` with class
@@ -403,13 +419,9 @@ def select_replay_candidates(
         raise ValueError("candidate inputs, budget, or surprise_weight are invalid.")
 
     strategy = str(strategy).lower()
-    valid = {
-        "all", "uniform", "random", "confidence", "surprise", 
-        "confidence_surprise"
-    }
     # Reject misspelled treatments rather than silently changing the experiment.
-    if strategy not in valid:
-        raise ValueError(f"strategy must be one of {sorted(valid)}.")
+    if strategy not in REPLAY_SELECTIONS:
+        raise ValueError(f"strategy must be one of {sorted(REPLAY_SELECTIONS)}.")
     selected_num = min(budget, len(x))
     rng = np.random.default_rng(seed)
 
@@ -438,11 +450,12 @@ def select_replay_candidates(
             raise ValueError("teacher probabilities and candidate labels are incompatible.")
         confidence = np.max(probs, axis=1)
         surprise = -np.log(np.clip(probs[np.arange(len(y)), y], 1e-12, 1.))
+        score_name = strategy.removeprefix("balanced_")
         # Use the requested single cognitive signal directly.
-        if strategy == "confidence":
+        if score_name == "confidence":
             scores = confidence
         # Select high prediction error for surprise-only consolidation.
-        elif strategy == "surprise":
+        elif score_name == "surprise":
             scores = surprise
         # Combine scale-free confidence and surprise with an explicit weight.
         else:
@@ -455,7 +468,8 @@ def select_replay_candidates(
 
         tie_order = rng.permutation(len(x))
         ranked = tie_order[np.argsort(scores[tie_order], kind="stable")[::-1]]
-        indices = ranked[:selected_num]
+        indices = _balanced_indices(y, selected_num, rng, ranked=ranked) \
+            if strategy in BALANCED_SCORED_REPLAY else ranked[:selected_num]
 
     selected_labels = y[indices]
     class_counts = {

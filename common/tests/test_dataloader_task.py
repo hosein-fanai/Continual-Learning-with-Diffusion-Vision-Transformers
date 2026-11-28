@@ -19,7 +19,7 @@ import numpy as np
 
 from common.config import Config
 from common.dataloader import get_datasets, load_mnist, preprocess_dataset
-from common.hpo import run_hpo
+from common.hpo.hpo import run_hpo
 from common.learner import _load_continual_arrays, continually_learn
 from common.model import get_model
 
