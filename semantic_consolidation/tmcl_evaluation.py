@@ -40,8 +40,17 @@ def _require_frozen(before: list[tuple[object, np.ndarray]], adapter: object) ->
         raise RuntimeError("Frozen TMCL evaluation changed the backbone or modulation state.")
 
 
+def _image_progress(rows: int, verbose: int | str) -> tf.keras.utils.Progbar | None:
+    """Use Keras's normal refresh interval and verbosity modes for manual image batches."""
+
+    # Quiet readouts can bypass the progress object and its updates altogether.
+    if not verbose:
+        return None
+    return tf.keras.utils.Progbar(rows, unit_name="image", verbose=1 if verbose == "auto" else verbose)
+
+
 def extract_frozen_features(adapter: object, images: np.ndarray, last_layers: int = 4, 
-                            batch_size: int = 256, flip: bool = False) -> np.ndarray:
+                            batch_size: int = 256, flip: bool = False, verbose: int | str = 0) -> np.ndarray:
     """Extract clean or deterministically flipped cached features without changing state."""
 
     images = np.asarray(images, dtype="float32")
@@ -49,8 +58,13 @@ def extract_frozen_features(adapter: object, images: np.ndarray, last_layers: in
     # Feature rows must correspond to an explicitly nonempty aligned image cohort.
     if images.ndim != 4 or len(images) == 0 or not np.isfinite(images).all():
         raise ValueError("Frozen feature extraction requires finite nonempty NHWC images.")
+    stage = "flipped frozen features" if flip else "clean frozen features"
+    # Distinguish each cache build before the first frozen encoder pass.
+    if verbose:
+        print(f"TMCL extracting {stage} for {len(images)} images", flush=True)
     before = _state(adapter)
     chunks = []
+    progress = _image_progress(len(images), verbose)
     try:
         for start in range(0, len(images), batch_size):
             inputs = tf.convert_to_tensor(images[start:start + batch_size])
@@ -62,6 +76,9 @@ def extract_frozen_features(adapter: object, images: np.ndarray, last_layers: in
             if output.shape != (len(inputs), spec["width"]) or not np.isfinite(output).all():
                 raise ValueError("Frozen readout returned nonfinite or misaligned feature vectors.")
             chunks.append(output)
+            # The native bar refreshes at its normal interval, including the final partial batch.
+            if progress is not None:
+                progress.add(len(output))
     finally:
         _require_frozen(before, adapter)
     return np.concatenate(chunks, axis=0)
@@ -189,6 +206,7 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
     The fixed encoder permits exact caching of both horizontal-flip states;
     each shuffled training row chooses a new Bernoulli(.5) flip on each epoch.
     This preserves online flip semantics without rerunning a frozen backbone.
+    Native MNIST (28x28 grayscale) uses only clean features, without reflections.
     ``base_learning_rate`` is scaled by batch_size/256, as in the reference.
     The last incomplete training batch is dropped; evaluation retains all rows.
     """
@@ -201,16 +219,29 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
     # An absent declared class would silently replace the full-benchmark readout with a sparse one.
     if set(train_labels.tolist()) != set(range(len(classes))):
         raise ValueError("Linear training labels must cover every declared class.")
+    # Show the two distinct cohorts before building their feature caches.
+    if verbose:
+        print(f"TMCL linear readout training={len(train_images)} evaluation={len(eval_images)} epochs={epochs}", flush=True)
     before = _state(adapter)
-    clean = extract_frozen_features(adapter, train_images, last_layers, feature_batch_size)
-    flipped = extract_frozen_features(adapter, train_images, last_layers, feature_batch_size, flip=True)
-    evaluation = extract_frozen_features(adapter, eval_images, last_layers, feature_batch_size)
-    variants = tf.constant(np.stack([clean, flipped], axis=1))
-    rng = tf.random.Generator.from_seed(derive_seed(seed, "tmcl_linear_flip"))
+    clean = extract_frozen_features(adapter, train_images, last_layers, feature_batch_size, verbose=verbose)
+    mnist = np.asarray(train_images).shape[1:] == (28, 28, 1)
+    # Native digit identity is not invariant to horizontal reflection; cache only clean features.
+    if mnist:
+        variants = tf.constant(clean)
+        rng = None
+    # Preserve the original RGB feature cache and random stream exactly.
+    else:
+        flipped = extract_frozen_features(adapter, train_images, last_layers, feature_batch_size, flip=True, verbose=verbose)
+        variants = tf.constant(np.stack([clean, flipped], axis=1))
+        rng = tf.random.Generator.from_seed(derive_seed(seed, "tmcl_linear_flip"))
+    evaluation = extract_frozen_features(adapter, eval_images, last_layers, feature_batch_size, verbose=verbose)
 
     def choose_flip(indices: tf.Tensor) -> tf.Tensor:
-        """Select exactly one frozen feature vector per independently flipped image row."""
+        """Select clean digit features or one independently flipped RGB feature per row."""
 
+        # Native MNIST has one feature variant and consumes no flip randomness.
+        if mnist:
+            return tf.gather(variants, indices)
         choice = tf.cast(rng.uniform(tf.shape(indices), dtype=tf.float32) < .5, tf.int32)
         return tf.gather_nd(variants, tf.stack([tf.cast(indices, tf.int32), choice], axis=1))
 
@@ -226,7 +257,7 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
         compile_args={"optimizer": TMCLSGD(learning_rate=rate, momentum=.9), 
                       "loss": "sparse_categorical_crossentropy", "metrics": ["accuracy"]}, 
         architecture_kwargs={"input_shape": tuple([clean.shape[1]]), "hidden_dims": (), 
-                             "use_batch_norm": False}, verbose=0, seed=seed
+                             "use_batch_norm": False}, verbose=verbose, seed=seed
     )
     # Native Linear initialization uses independent uniform kernel and bias distributions.
     initializer = np.random.default_rng(derive_seed(seed, "tmcl_linear_initialization"))
@@ -246,25 +277,29 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
         # Full-budget probes do not permit early stopping or missing training batches.
         if int(model.optimizer.iterations.numpy()) != expected_updates:
             raise RuntimeError("Linear probe optimizer count differs from the declared full budget.")
-        predicted = []
-        for start in range(0, len(evaluation), feature_batch_size):
-            probabilities = model(evaluation[start:start + feature_batch_size], training=False).numpy()
-            predicted.extend(np.asarray(classes)[np.argmax(probabilities, axis=1)].tolist())
+        # Prediction runs on cached features after the separate linear fit has completed.
+        if verbose:
+            print("TMCL linear readout prediction", flush=True)
+        probabilities = model.predict(evaluation, batch_size=feature_batch_size, verbose=verbose)
+        predicted = np.asarray(classes)[np.argmax(probabilities, axis=1)]
     finally:
         _require_frozen(before, adapter)
-    return {"method": "linear", "metrics": classification_metrics(
-                np.asarray(predicted), np.asarray(eval_labels), classes, task_classes), 
+    metrics = classification_metrics(predicted, np.asarray(eval_labels), classes, task_classes)
+    # Report accuracy only after the frozen state and predictions have been verified.
+    if verbose:
+        print(f"TMCL linear readout accuracy={metrics['accuracy']:.6g} ({metrics['correct']}/{metrics['count']})", flush=True)
+    return {"method": "linear", "metrics": metrics, 
             "feature_spec": adapter.readout_spec(last_layers), "classes": list(classes), 
             "epochs": epochs, "batch_size": batch_size, "optimizer_updates": expected_updates, 
             "learning_rates": schedule.rates, "history": history, "seed": seed, 
             "train_rows": len(clean), "train_labels": "all_supplied_training_labels", 
-            "augmentation": "independent_horizontal_flip_p0.5", "l2_normalize": False, 
+            "augmentation": "none_mnist" if mnist else "independent_horizontal_flip_p0.5", "l2_normalize": False, 
             "head_weights": [value.tolist() for value in model.get_weights()]}
 
 
 def weighted_knn_predict(bank: np.ndarray, bank_labels: np.ndarray, queries: np.ndarray, 
                          classes: list[int], neighbors: int = 20, 
-                         temperature: float = .07, batch_size: int = 256) -> np.ndarray:
+                         temperature: float = .07, batch_size: int = 256, verbose: int | str = 0) -> np.ndarray:
     """Use cosine top-k and temperature-weighted votes over every labelled bank row."""
 
     bank = np.asarray(bank, dtype="float32")
@@ -283,6 +318,10 @@ def weighted_knn_predict(bank: np.ndarray, bank_labels: np.ndarray, queries: np.
     # F.normalize's norm floor 1e-12 is a squared-norm floor 1e-24 in TensorFlow.
     normalized = tf.math.l2_normalize(tf.constant(bank), axis=1, epsilon=1e-24)
     predictions = []
+    progress = _image_progress(len(queries), verbose)
+    # Identify the query pass after the two feature extractions.
+    if verbose:
+        print("TMCL kNN prediction", flush=True)
     for start in range(0, len(queries), batch_size):
         current = tf.math.l2_normalize(tf.constant(queries[start:start + batch_size]), axis=1, epsilon=1e-24)
         cosine = tf.linalg.matmul(current, normalized, transpose_b=True)
@@ -290,22 +329,31 @@ def weighted_knn_predict(bank: np.ndarray, bank_labels: np.ndarray, queries: np.
         weights = tf.exp((similarity - similarity[:, :1]) / temperature)
         votes = tf.reduce_sum(tf.one_hot(tf.gather(labels, indices), len(classes)) * weights[..., None], axis=1)
         predictions.extend(np.asarray(classes)[tf.argmax(votes, axis=1).numpy()].tolist())
+        # Update the native bar with the actual number of completed query rows.
+        if progress is not None:
+            progress.update(len(predictions))
     return np.asarray(predictions, dtype="int64")
 
 
 def knn_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.ndarray, 
                  eval_images: np.ndarray, eval_labels: np.ndarray, classes: list[int], 
                  task_classes: list[list[int]] | None = None, neighbors: int = 20, 
-                 temperature: float = .07, feature_batch_size: int = 256) -> dict[str, object]:
+                 temperature: float = .07, feature_batch_size: int = 256, verbose: int | str = 0) -> dict[str, object]:
     """Evaluate clean last-layer features with a full-label bank and no learned probe."""
 
-    bank = extract_frozen_features(adapter, train_images, 1, feature_batch_size)
-    queries = extract_frozen_features(adapter, eval_images, 1, feature_batch_size)
+    # Announce the bank and query cohorts before the two clean feature passes.
+    if verbose:
+        print(f"TMCL kNN readout bank={len(train_images)} queries={len(eval_images)} neighbors={neighbors}", flush=True)
+    bank = extract_frozen_features(adapter, train_images, 1, feature_batch_size, verbose=verbose)
+    queries = extract_frozen_features(adapter, eval_images, 1, feature_batch_size, verbose=verbose)
     predictions = weighted_knn_predict(
-        bank, train_labels, queries, classes, neighbors, temperature, feature_batch_size
+        bank, train_labels, queries, classes, neighbors, temperature, feature_batch_size, verbose=verbose
     )
-    return {"method": "weighted_knn", "metrics": classification_metrics(
-                predictions, np.asarray(eval_labels), classes, task_classes), 
+    metrics = classification_metrics(predictions, np.asarray(eval_labels), classes, task_classes)
+    # Report the count as well as the fraction for bounded query cohorts.
+    if verbose:
+        print(f"TMCL kNN readout accuracy={metrics['accuracy']:.6g} ({metrics['correct']}/{metrics['count']})", flush=True)
+    return {"method": "weighted_knn", "metrics": metrics, 
             "feature_spec": adapter.readout_spec(1), "classes": list(classes), 
             "neighbors": neighbors, "temperature": temperature, "bank_rows": len(bank), 
             "zero_norm_bank_rows": int(np.sum(np.linalg.norm(bank, axis=1) == 0)), 

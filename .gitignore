@@ -7,8 +7,10 @@ __pycache__
 old
 tmp
 
+/common/hpo/
+
 /files/data/*
-/files/notebooks/hpo/DiT HPO Codex/**
+/files/notebooks/hpo/
 /files/results/
 /files/others/
 /files/thesis/

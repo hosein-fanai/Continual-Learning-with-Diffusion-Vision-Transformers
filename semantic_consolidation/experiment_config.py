@@ -41,22 +41,33 @@ class TMCLReadoutConfig:
 
 @dataclass
 class TMCLExperimentConfig:
-    """Enable either post-task hybrid learning or standalone TMCL.
+    """Choose the continual learning schedule for semantic consolidation.
 
-    ``enabled=False`` retains ordinary training. When enabled, ``hybrid`` is
-    the default method: ordinary replay/distillation fitting is followed by a
-    current-image TMCL session before evaluation and checkpointing. The
+    ``enabled=False`` retains ordinary training. The default ``hybrid`` method
+    follows each ordinary task fit with a TMCL session. In ``hybrid_v2``, task
+    one combines the ordinary joint objective and the VI pretraining objective
+    across the ordinary fit epochs. Acquisition and consolidation follow on
+    task one and are the only training phases on later tasks. The
     ``standalone`` method runs only TMCL representation phases and separate
     frozen readouts. This distinction is part of checkpoint identity.
 
-    ``settings`` contains overrides of TMCLSettings. An omitted settings.seed
+    ``settings`` contains overrides of TMCLSettings. In ``hybrid_v2``,
+    ``settings.pretrain_vi_weight`` overrides the VI coefficient for the first
+    joint fit. It defaults to ``settings.vi_weight``. In this method the semantic
+    network defaults to the wrapper's evaluation branch. An omitted settings.seed
     inherits the experiment seed. ``labelled_fraction`` is the per-current-class
     acquisition fraction in (0, 1], with at least two distinct rows per class.
     ``dataset_seed`` independently fixes those sampled rows when supplied.
+    ``pretrained_generator_config`` names a complete generator YAML required
+    for optional standalone generated replay. ``replay_generation_timing``
+    selects actual hybrid sampling after joint fitting or after consolidation;
+    the latter pool is checkpointed for the following task's consolidation.
     """
 
     enabled: bool = False
     method: str = "hybrid"
+    pretrained_generator_config: str | None = None
+    replay_generation_timing: str = "after_joint_training"
     settings: dict[str, object] = field(default_factory=dict)
     labelled_fraction: float = 0.01
     dataset_seed: int | None = None
@@ -68,9 +79,15 @@ class TMCLExperimentConfig:
         # Strings such as "false" cannot silently enable an experiment method.
         if type(self.enabled) is not bool:
             raise TypeError("semantic_consolidation.enabled must be boolean.")
-        # The two modes have intentionally different objectives and evaluation.
-        if self.method not in ("hybrid", "standalone"):
-            raise ValueError("semantic_consolidation.method must be hybrid or standalone.")
+        # Each schedule owns its objectives, phase order and checkpoint identity.
+        if self.method not in ("hybrid", "hybrid_v2", "standalone"):
+            raise ValueError("semantic_consolidation.method must be hybrid, hybrid_v2 or standalone.")
+        # Timing names identify real phase boundaries, not alternate model snapshots.
+        if self.replay_generation_timing not in ("after_joint_training", "after_consolidation"):
+            raise ValueError("replay_generation_timing must be after_joint_training or after_consolidation.")
+        # The pretrained artifact reuses the existing Config loader rather than an inline schema.
+        if self.pretrained_generator_config is not None and not isinstance(self.pretrained_generator_config, str):
+            raise TypeError("pretrained_generator_config must be a Config YAML path or null.")
         # Programmatic callers may supply the existing immutable settings object.
         if isinstance(self.settings, TMCLSettings):
             self.settings = asdict(self.settings)
@@ -78,7 +95,7 @@ class TMCLExperimentConfig:
         if not isinstance(self.settings, Mapping):
             raise TypeError("semantic_consolidation.settings must be a mapping.")
         self.settings = dict(self.settings)
-        TMCLSettings(**self.settings)
+        self.resolved_settings(seed=TMCLSettings.seed)
         # This fraction specifies a distinct labelled subset, not an optimizer scalar.
         if isinstance(self.labelled_fraction, bool) or not isinstance(self.labelled_fraction, (int, float)) \
         or not isfinite(self.labelled_fraction) or not 0 < self.labelled_fraction <= 1:
@@ -90,7 +107,26 @@ class TMCLExperimentConfig:
         if not isinstance(self.readout, TMCLReadoutConfig):
             self.readout = TMCLReadoutConfig(**self.readout)
 
-    def resolved_settings(self, seed: int) -> TMCLSettings:
-        """Apply the experiment seed only when no phase seed was explicitly supplied."""
+    @property
+    def pretrain_vi_weight(self) -> float:
+        """Return the first-task VI coefficient for the combined hybrid_v2 fit."""
 
-        return TMCLSettings(**{"seed": seed, **self.settings})
+        weight = self.settings.get("pretrain_vi_weight")
+        # A missing override inherits the VI coefficient used by consolidation.
+        if weight is None:
+            weight = self.settings.get("vi_weight", TMCLSettings.vi_weight)
+        return float(weight)
+
+    def resolved_settings(self, seed: int, test_network_name: str = "ema", use_ema: bool = True) -> TMCLSettings:
+        """Resolve the seed, semantic branch and budget for a separate pretraining fit."""
+
+        values = {"seed": seed, **self.settings}
+        # VI uses the ordinary joint-fit budget in hybrid_v2.
+        if self.method == "hybrid_v2":
+            values.setdefault("network_name", test_network_name if use_ema else "raw")
+            weight = values.pop("pretrain_vi_weight", None)
+            # Only the combined fit consumes this experiment-specific loss coefficient.
+            if weight is not None and (isinstance(weight, bool) or not isinstance(weight, (int, float))):
+                raise TypeError("pretrain_vi_weight must be numeric or null.")
+            values["pretrain_epochs"] = 0
+        return TMCLSettings(**values)

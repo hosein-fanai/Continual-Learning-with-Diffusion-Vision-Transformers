@@ -1,8 +1,8 @@
-"""Standalone continual YAML recipes and their real bounded training contracts.
+"""Single-Config continual learning and its bounded training contracts.
 
 The categorical matrix checks all sixteen independent noise/classifier teacher
 choices for both wrapper versions. Small two-task executions additionally cover
-all six recipes and the current-only/opposite-role lifecycle edges; they use
+all six model combinations and the current-only/opposite-role lifecycle edges; they use
 synthetic CIFAR-shaped rows and never download data or establish benchmark scores.
 """
 
@@ -30,7 +30,6 @@ from common.train import main
 from diffusion import DiffusionClassifier, DiffusionClassifierV2, DiffusionModel, DiffusionTransformer
 
 
-_DIRECTORY = Path(__file__).resolve().parents[2] / "files" / "configs" / "experiments"
 _RECIPES = (
     "continual_dit_dnn", "continual_dit_cnn", "continual_vae_dnn", 
     "continual_vae_cnn", "continual_dit_clf_v1", "continual_dit_clf_v2"
@@ -54,9 +53,23 @@ def _set_roles(config: Config, noise: str, classifier: str) -> None:
 
 
 def _tiny_config(recipe: str, root: Path) -> Config:
-    """Retain a recipe's routing while bounding geometry, data and phase effort."""
+    """Configure a replay generator and classifier directly on a two-task CIFAR stream."""
 
-    config = load_config(_DIRECTORY / (recipe + ".yaml"))
+    generator, classifier = recipe.removeprefix("continual_").split("_", 1)
+    attached = classifier.startswith("clf_")
+    config = Config(
+        dataset={"name": "cifar10"}, 
+        model={"name": "dit_classifier" if attached else {"dit": "diffusion_transformer", "vae": "vae"}[generator], 
+               "classifier_name": "dnn" if attached else classifier}, 
+        continually_learn={"use_generative_model_classifier": attached, "return_details": True, 
+                           "experiment_phase": "development", "replay_budget_mode": "fixed_total", 
+                           "generative_model_kwargs": {"train_num": -1, "samples_per_class": 2}, 
+                           "plot_results": False, "show_generated_images": False}, 
+        optimizer={"schedule": "constant"}, 
+        reporting={"save_final_images": False, "save_final_gifs": False, "save_history_plot": False, 
+                   "run_valset_eval": True, "run_trainset_eval": False}, 
+        training={"task": "continual", "save_gifs": False, "report_every_epoch": False}
+    )
     config.dataset.batch_size = 8
     config.dataset.validation_ratio = .25
     config.dataset.shuffle_buffer = 32
@@ -69,15 +82,22 @@ def _tiny_config(recipe: str, root: Path) -> Config:
     }
     # VAE owns flattened RGB vectors; the external classifier retains its own geometry.
     if config.model.name == "vae":
-        config.model.kwargs.update(latent_dim=2, hiddens_dims=[4])
+        config.model.kwargs.update(conditioned=True, latent_dim=2, hiddens_dims=[4], 
+                                   hiddens_kwargs={"actv": "relu", "use_batch_norm": False}, last_activation="sigmoid")
     # Native diffusion models keep the recipe's wrapper and grow a dynamic vocabulary.
     else:
         config.model.kwargs.update(
-            patch_size=16, dim=4, depth=1, mha_num_heads=1, vit_block_mlp_ratio=1., timesteps=4
+            image_size=32, channels=3, patch_size=16, dim=4, depth=1, mha_num_heads=1, 
+            vit_block_mlp_ratio=1., timesteps=4, num_classes=None, use_cfg=True
         )
         # The classifier branch is absent from generator-only DiT recipes.
-        if config.model.name == "dit_classifier":
-            config.model.kwargs.update(clf_depth=1, clf_mha_num_heads=1, clf_vit_block_mlp_ratio=1.)
+        if attached:
+            config.model.wrapper_name = "diffusion_classifier_v2" if classifier == "clf_v2" else "diffusion_classifier"
+            config.model.kwargs.update(clf_depth=1, clf_mha_num_heads=1, clf_vit_block_mlp_ratio=1., classifier_mlp_ratio=1)
+            config.model.wrapper_kwargs.update(clf_distil_type="soft", clf_distil_temperature=2., 
+                                               clf_distil_scope="old_classes", dual_teacher_scope="task", 
+                                               clf_train_class_input_type="null_class_only", mask_by_nulls=False)
+            _set_roles(config, "previous", "previous")
         config.model.wrapper_kwargs.update(
             use_ema=False, test_network_name="raw", test_steps=2, scheduler_name="linear", p_uncond=0.
         )
@@ -151,24 +171,6 @@ class ContinualExperimentConfigTests(unittest.TestCase):
             # V2 maintains separate optimizer iterations for its disjoint phase groups.
             if isinstance(generator, DiffusionClassifierV2):
                 self.assertIsNot(generator.gen_optimizer, generator.clf_optimizer)
-
-    def test_all_six_recipes_are_standalone_and_round_trip(self) -> None:
-        """Every recipe uses one complete Config with no specialist artifact dependencies."""
-
-        with tempfile.TemporaryDirectory() as directory:
-            for recipe in _RECIPES:
-                with self.subTest(recipe=recipe):
-                    config = load_config(_DIRECTORY / (recipe + ".yaml"))
-                    self.assertEqual(config.training.task, "continual")
-                    self.assertEqual(config.dataset.validation_source, "split")
-                    self.assertEqual(config.continually_learn.experiment_phase, "development")
-                    self.assertFalse(config.continually_learn.use_buffer)
-                    self.assertTrue(config.continually_learn.use_generative_replay)
-                    self.assertIsNone(config.model.weights_path)
-                    self.assertFalse(config.continually_learn.specialist_teacher_descriptors)
-                    saved = Path(directory) / (recipe + ".yaml")
-                    save_config(config, saved)
-                    self.assertEqual(config, load_config(saved))
 
     def test_all_six_recipes_reach_the_correct_factory_paths(self) -> None:
         """Build the actual configured families with small compatible architecture widths."""

@@ -765,7 +765,8 @@ class DiffusionClassifierV2(DiffusionClassifier):
         uncond_labels: tf.Tensor | None = None, 
         scale: float | None = None, 
         network_name: NetworkName = "raw", 
-        training: bool = False
+        training: bool = False, 
+        **kwargs: object
     ) -> tuple[tuple[object, object | None], ...]:
         """Run denoiser predictions without executing the V2 classifier branch.
 
@@ -806,6 +807,23 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 execution and full-return mapping/tuple-unpacking errors propagate.
         """
 
+        # The joint step requests the complete native denoiser and classifier outputs.
+        if self._train_part == "joint" or self._test_part == "joint":
+            return super().call_network(
+                x_t, 
+                t_batch, 
+                cond_labels, 
+                uncond_labels, 
+                scale, 
+                network_name=network_name, 
+                training=training, 
+                **kwargs
+            )
+        
+        # Outside the combined mode the V2 denoiser accepts only its original options.
+        if kwargs:
+            raise TypeError(f"Unknown V2 denoiser options: {sorted(kwargs)}")
+        
         network = self.get_network(network_name)
 
 
@@ -903,15 +921,21 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 dynamic loss scaling may skip nonfinite updates.
         """
 
+        # Both optimizers consume the same joint forward on their disjoint native variables.
+        if self._train_part == "joint" and variables is None:
+            apply_policy_gradients(tape, self.gen_optimizer, loss, self.gen_trainable_variables)
+            apply_policy_gradients(tape, self.clf_optimizer, loss, self.clf_trainable_variables)
+
+            return
+        
         # Fall back to generator variables for direct generator-step calls.
         if variables is None:
-            variables = self._active_trainable_variables \
-                        or self.gen_trainable_variables
+            variables = self._active_trainable_variables or self.gen_trainable_variables
 
         # Use the classifier optimizer for its active phase or exact variable-group object.
         optimizer = self.clf_optimizer if (
-            self._train_part == "discriminator"
-            or variables is self.clf_trainable_variables
+            self._train_part == "discriminator" or 
+            variables is self.clf_trainable_variables
         ) else self.gen_optimizer
         apply_policy_gradients(
             tape, 
@@ -961,6 +985,10 @@ class DiffusionClassifierV2(DiffusionClassifier):
                         if self._train_part == "discriminator" \
                         else self.gen_trainable_variables
 
+        # A shared fit has updated both sets of raw weights before this single EMA step.
+        if self._train_part == "joint":
+            return super().update_ema()
+        
         # Batch-normalization state can change during either phase despite not
         # belonging to either optimizer's trainable-variable group.
         if variables is not None:
@@ -1102,6 +1130,10 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 failures propagate during dataset iteration.
         """
 
+        # Combined batches retain both diffusion tensors and classifier targets.
+        if self._test_part == "joint":
+            return super().prep_inputs_map(x0, labels, replay_mask)
+        
         # Generator loss does not consume KD provenance; accept and discard it.
         if self._test_part != "discriminator":
             return DiffusionModel.prep_inputs_map(self, x0, labels)
@@ -1209,6 +1241,28 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 merged_dict[output_key] = value
 
         return merged_dict
+
+    def fit_joint(self, **kwargs: object) -> callbacks.History:
+        """Fit one shared denoising/classification loss, preserving both V2 optimizer groups."""
+
+        old_train, old_test = self._train_part, self._test_part
+        self._switch_train_part("joint")
+        self._switch_test_part("joint")
+
+        try:
+            return super().fit(**kwargs)
+        finally:
+            self._switch_train_part(old_train)
+            self._switch_test_part(old_test)
+
+    def _classifier_inputs(self, prepared: tuple[tf.Tensor, ...], training: bool) -> tuple[tf.Tensor, tf.Tensor]:
+        """Preserve V2's clean default in the combined fit when its training noise cap is absent."""
+
+        # A missing V2 cap has always meant clean, timestep-zero classifier supervision.
+        if self._train_part == "joint" and training and self.clf_train_noisified_max_timesteps == 0:
+            return prepared[0], tf.zeros_like(prepared[2])
+        
+        return super()._classifier_inputs(prepared, training=training)
 
     def fit_generator(self, **kwargs: object) -> callbacks.History:
         """Fit only the generator variable group with diffusion objectives.
@@ -1420,6 +1474,10 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 while ``eval_both=False``.
         """
 
+        # Keras validation inside a combined fit uses the same primary joint metrics.
+        if self._test_part == "joint" and test_part is None and not eval_both:
+            return super().evaluate(**kwargs)
+        
         # Reuse the active evaluation phase only when the caller omits an explicit selector.
         test_part = self._test_part if test_part is None else test_part
 
@@ -1642,6 +1700,15 @@ class DiffusionClassifierV2(DiffusionClassifier):
             classes_pred, ctr_preds, 
             distil_classes) = outputs
 
+            # Feature regularization belongs to the classifier phase and its existing variable group.
+            if self.barlow_loss_coef != 0.:
+                barlow_loss = self.compute_barlow_loss(
+                    x0, 
+                    seed=self._random_streams["barlow"].next_seed(), 
+                    training=True
+                )
+                loss += tf.cast(self.barlow_loss_coef, loss.dtype) * tf.cast(barlow_loss, loss.dtype)
+
         self.apply_grads(tape, loss, self.clf_trainable_variables)
         self.update_ema(self.clf_trainable_variables)
         # Derive token-metric exposure only for an active classifier regularizer objective. Derive
@@ -1670,6 +1737,14 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 clf_acc_mask
             ) if self.use_clf_distil_loss else None
         )
+
+        # Report only the discriminator's explicitly enabled feature objective.
+        if self.barlow_loss_coef != 0.:
+            self.barlow_loss_tracker.update_state(
+                barlow_loss, 
+                sample_weight=tf.cast(tf.shape(x0)[0], self.dtype_policy.variable_dtype)
+            )
+            results[self.barlow_loss_tracker.name] = self.barlow_loss_tracker.result()
 
         return results
 
@@ -1820,6 +1895,10 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 method.  The active phase also selects its own optimizer.
         """
 
+        # Dispatch the single combined fit through the native joint classifier step.
+        if self._train_part == "joint":
+            return super().train_step(inputs)
+        
         # Dispatch generator-phase training with its optimizer.
         if self._train_part == "generator":
             return self.generator_train_step(inputs)
@@ -1859,6 +1938,10 @@ class DiffusionClassifierV2(DiffusionClassifier):
             ValueError: If no known test phase is active.
         """
 
+        # Validate the combined fit with the native joint classifier evaluator.
+        if self._test_part == "joint":
+            return super().test_step(inputs)
+        
         # Dispatch evaluation to generator metrics for that active phase.
         if self._test_part == "generator":
             return self.generator_test_step(inputs)
@@ -1878,8 +1961,13 @@ if __name__ == "__main__":
     network = DiTClassifier()
     model = DiffusionClassifierV2(network=network)
     model.compile()
+    
     images = tf.zeros([1, network.image_size, network.image_size, network.channels])
     timesteps = tf.zeros([1], dtype=tf.int32)
     labels = tf.ones([1], dtype=tf.int32)
     outputs = model.call_network(images, timesteps, labels)
-    print(tf.nest.map_structure(lambda value: value.shape if tf.is_tensor(value) else value, outputs))
+    
+    print(tf.nest.map_structure(
+        lambda value: value.shape if tf.is_tensor(value) else value, 
+        outputs
+    ))

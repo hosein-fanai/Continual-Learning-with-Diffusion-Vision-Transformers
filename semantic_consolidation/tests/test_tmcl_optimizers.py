@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
@@ -78,6 +80,150 @@ class TMCLAdamWTests(unittest.TestCase):
         expected = -0.001 * 1e-12 / (1e-12 + 1e-8)
         self.assertAlmostEqual(float(reference_variable[0]), expected, delta=1e-12)
         self.assertGreater(abs(float(reference_variable[0])), 10. * abs(float(keras_variable[0])))
+
+    def test_delayed_first_gradient_uses_parameter_clock_and_current_schedule_rate(self) -> None:
+        """An omitted head starts at Adam step one while its group's LR keeps advancing."""
+
+        for delay in (5, 100):
+            with self.subTest(delay=delay):
+                always = tf.Variable([0.])
+                delayed = tf.Variable([0.])
+                schedule = tf.keras.optimizers.schedules.PiecewiseConstantDecay(
+                    boundaries=[delay - 1], values=[0.01, 0.001]
+                )
+                optimizer = TMCLAdamW(learning_rate=schedule, weight_decay=0.)
+                optimizer.build([always, delayed])
+                for _ in range(delay):
+                    optimizer.apply_gradients([(tf.zeros_like(always), always)])
+                self.assertEqual(int(optimizer._parameter_steps[1]), 0)
+                optimizer.apply_gradients([(tf.zeros_like(always), always), (tf.ones_like(delayed), delayed)])
+                self.assertAlmostEqual(float(delayed[0]), -0.001 / (1. + 1e-8), delta=1e-9)
+                self.assertEqual(int(optimizer.iterations), delay + 1)
+                self.assertEqual([int(value) for value in optimizer._parameter_steps], [delay + 1, 1])
+
+    def test_none_skips_state_but_zero_gradient_and_zero_rate_count_updates(self) -> None:
+        """Missing gradients skip decay/moments; numerical zeros remain actual Adam steps."""
+
+        always = tf.Variable([0.])
+        omitted = tf.Variable([2.], name="omitted")
+        zero = tf.Variable([2.])
+        variables = [always, omitted, zero]
+        optimizer = TMCLAdamW(learning_rate=0.1, weight_decay=0.2, beta_1=0.8, beta_2=0.7)
+        optimizer.apply_gradients([(tf.ones_like(variable), variable) for variable in variables])
+        omitted_state = [value.numpy().copy() for value in (
+            omitted, optimizer._momentums[1], optimizer._velocities[1], optimizer._parameter_steps[1]
+        )]
+        with self.assertWarnsRegex(UserWarning, "Gradients do not exist"):
+            optimizer.apply_gradients([
+                (tf.zeros_like(always), always), (None, omitted), (tf.zeros_like(zero), zero)
+            ])
+        before_zero_rate = zero.numpy().copy()
+        optimizer.learning_rate.assign(0.)
+        with self.assertWarnsRegex(UserWarning, "Gradients do not exist"):
+            optimizer.apply_gradients([
+                (tf.zeros_like(always), always), (None, omitted), (tf.ones_like(zero), zero)
+            ])
+        for value, expected in zip((
+            omitted, optimizer._momentums[1], optimizer._velocities[1], optimizer._parameter_steps[1]
+        ), omitted_state):
+            np.testing.assert_array_equal(value.numpy(), expected)
+        np.testing.assert_array_equal(zero.numpy(), before_zero_rate)
+        expected, first, second, _ = _reference(
+            np.array([2.]), [np.array([1.]), np.array([0.]), np.array([1.])], 
+            [0.1, 0.1, 0.], 0.2, 0.8, 0.7, 1e-8, False
+        )
+        np.testing.assert_allclose(zero.numpy(), expected, rtol=3e-6, atol=3e-8)
+        np.testing.assert_allclose(optimizer._momentums[2].numpy(), first, rtol=3e-6, atol=3e-8)
+        np.testing.assert_allclose(optimizer._velocities[2].numpy(), second, rtol=3e-6, atol=3e-8)
+        self.assertEqual([int(value) for value in optimizer._parameter_steps], [3, 1, 3])
+        self.assertEqual(int(optimizer.iterations), 3)
+
+    def test_repeated_build_preserves_registered_scalar_integer_counters(self) -> None:
+        """One scalar per tensor is registered once, without resetting learned clocks."""
+
+        variables = [tf.Variable([1., 2.]), tf.Variable([[3.], [4.]])]
+        optimizer = TMCLAdamW(weight_decay=0.)
+        optimizer.build(variables)
+        self.assertEqual(len(optimizer._parameter_steps), len(variables))
+        for counter in optimizer._parameter_steps:
+            self.assertEqual(tf.as_dtype(counter.dtype), tf.int64)
+            self.assertEqual(tuple(counter.shape), ())
+            self.assertEqual(int(counter), 0)
+            self.assertTrue(any(value is counter for value in optimizer.variables))
+        optimizer.apply_gradients([(tf.ones_like(variable), variable) for variable in variables])
+        original_ids = [id(value) for value in optimizer.variables]
+        original_values = [value.numpy().copy() for value in optimizer.variables]
+        optimizer.build(variables)
+        self.assertEqual([id(value) for value in optimizer.variables], original_ids)
+        for value, expected in zip(optimizer.variables, original_values):
+            np.testing.assert_array_equal(value.numpy(), expected)
+        self.assertEqual([int(value) for value in optimizer._parameter_steps], [1, 1])
+
+    def test_checkpoint_preserves_unequal_clocks_and_never_activated_parameter(self) -> None:
+        """True TensorFlow checkpoint recovery retains delayed and paused Adam histories."""
+
+        for amsgrad in (False, True):
+            with self.subTest(amsgrad=amsgrad), tempfile.TemporaryDirectory() as directory:
+                variables = [tf.Variable([value]) for value in (0.3, -0.6, 0.8)]
+                optimizer = TMCLAdamW(learning_rate=0.007, weight_decay=0.02, amsgrad=amsgrad)
+                optimizer.build(variables)
+                optimizer.apply_gradients([(tf.constant([0.2]), variables[0])])
+                optimizer.apply_gradients([
+                    (tf.constant([-0.3]), variables[0]), (tf.constant([0.4]), variables[1])
+                ])
+                optimizer.apply_gradients([(tf.constant([0.1]), variables[0])])
+                self.assertEqual([int(value) for value in optimizer._parameter_steps], [3, 1, 0])
+                checkpoint = tf.train.Checkpoint(optimizer=optimizer, parameters=variables)
+                prefix = checkpoint.write(str(Path(directory) / "optimizer"))
+                restored_variables = [tf.Variable(tf.zeros_like(value)) for value in variables]
+                restored = tf.keras.optimizers.deserialize(tf.keras.optimizers.serialize(optimizer))
+                restored.build(restored_variables)
+                restored_checkpoint = tf.train.Checkpoint(optimizer=restored, parameters=restored_variables)
+                restored_checkpoint.read(prefix).assert_consumed()
+                self.assertEqual([int(value) for value in restored._parameter_steps], [3, 1, 0])
+                self.assertEqual(int(restored.iterations), 3)
+                for rate, indices in ((0.003, [0, 2]), (0.001, [1, 2]), (0.0005, [0, 1, 2])):
+                    for active, parameters in ((optimizer, variables), (restored, restored_variables)):
+                        active.learning_rate.assign(rate)
+                        active.apply_gradients([
+                            (tf.constant([0.2 * (index + 1)]), parameters[index]) for index in indices
+                        ])
+                for actual, expected in zip(restored_variables, variables):
+                    np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+                self.assertEqual(len(restored.variables), len(optimizer.variables))
+                for actual, expected in zip(restored.variables, optimizer.variables):
+                    np.testing.assert_array_equal(actual.numpy(), expected.numpy())
+                self.assertEqual([int(value) for value in restored._parameter_steps], [5, 3, 3])
+                self.assertEqual(int(restored.iterations), 6)
+
+    def test_traced_delayed_activation_reads_the_incremented_parameter_clock(self) -> None:
+        """Graph execution must not use a stale count or count another parameter's steps."""
+
+        always = tf.Variable([0.])
+        delayed = tf.Variable([0.])
+        optimizer = TMCLAdamW(learning_rate=0.001, weight_decay=0.)
+        optimizer.build([always, delayed])
+
+        @tf.function
+        def update_first() -> tf.Tensor:
+            """Advance only the always-connected parameter inside a traced update."""
+
+            optimizer.apply_gradients([(tf.ones_like(always), always)])
+            return tf.identity(always)
+
+        @tf.function
+        def update_both() -> tf.Tensor:
+            """Activate the delayed parameter after its native slots already exist."""
+
+            optimizer.apply_gradients([(tf.ones_like(always), always), (tf.ones_like(delayed), delayed)])
+            return tf.identity(delayed)
+
+        for _ in range(5):
+            update_first()
+        update_both()
+        self.assertAlmostEqual(float(delayed[0]), -0.001 / (1. + 1e-8), delta=1e-9)
+        self.assertEqual([int(value) for value in optimizer._parameter_steps], [6, 1])
+        self.assertEqual(int(optimizer.iterations), 6)
 
     def test_native_weight_decay_exclusion_is_preserved(self) -> None:
         """A zero-gradient vector excluded by identity receives no decoupled decay."""

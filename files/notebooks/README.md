@@ -1,8 +1,5 @@
 # Notebook examples
 
-Codex joint-classifier experiment notebooks, completed downloads, results and
-conclusions are collected in [DiT HPO Codex](<DiT HPO Codex/README.md>).
-
 The root-level DiT, U-DiT, classifier, and variational examples explore the
 project's existing model APIs. Their saved code and outputs may describe
 different experiments. Select a TensorFlow 2.20 kernel and use a fresh process
@@ -30,7 +27,7 @@ API; see the [growth contract](../../diffusion/README.md).
 
 [`init.py`](init.py) provides the canonical first-cell text through
 `notebook_setup_source()`. Notebook generators copy this returned string into
-maintained notebooks and generated HPO notebooks. Importing the qualified module
+the first code cell. Importing the qualified module
 `files.notebooks.init` and reading that source does not prepare a runtime or
 import scientific packages.
 
@@ -80,8 +77,8 @@ path-only setup without importing TensorFlow.
 Explicit `prepare_notebook()` owns checkout discovery and runtime preparation
 before the notebook's scientific imports.
 
-Older notebooks retain their original scientific code and optional dependencies,
-including Hyperas or Avalanche where used. Shared startup does not establish
+Older notebooks retain their original scientific code and optional dependencies.
+Shared startup does not establish
 that those historical experiments fully run with TensorFlow 2.20.
 
 The startup regression inventory follows Git's tracked and nonignored notebooks.
@@ -106,13 +103,12 @@ The examples use the official test arrays as validation. That workflow is explor
 validation results must not be presented as an untouched final test evaluation.
 For controlled studies, choose an explicit split and experiment phase through
 the [common data pipeline](../../common/README.md). The
-[single-YAML guide](../configs/EXPERIMENTS.md) provides generation, continual
-learning and hybrid/standalone TMCL recipes; the
-[TMCL guide](../../semantic_consolidation/TMCL.md) defines its representation
+[configuration guide](../configs/README.md) describes the YAML settings. The
+[TMCL guide](../../semantic_consolidation/README.md#entry-point-and-inputs) defines its representation
 training, labelled subset and frozen-readout protocol.
 The root image-example helper functions and V2 calls have targeted synthetic
 checks; their hundreds of training epochs are not run by the software suite.
-`legacy/` retains earlier experiment APIs and optional Hyperas dependencies.
+`legacy/` retains earlier experiment APIs and their optional dependencies.
 Its shared startup and cell syntax are checked, but historical training cells
 are archival and are not supported TensorFlow 2.20 entry points.
 

@@ -914,10 +914,12 @@ def get_model(
     data_contract = _resolve_dataset_options(config, kwargs)
     runtime_seed = data_contract["seed"]
     semantic_options = getattr(config, "semantic_consolidation", None)
-    hybrid_fixed_vocabulary = (
+    hybrid_tmcl = (
         task == "continual" and bool(getattr(semantic_options, "enabled", False))
-        and getattr(semantic_options, "method", "hybrid") == "hybrid"
+        and getattr(semantic_options, "method", "hybrid") in ("hybrid", "hybrid_v2")
     )
+    # Explicitly sized hybrid recipes can still reconstruct their historical fixed heads.
+    hybrid_fixed_vocabulary = hybrid_tmcl and config.model.kwargs.get("num_classes") is not None
 
     # Configured factories own the policy. Internal direct calls preserve the
     # installed policy unless runtime controls were supplied explicitly.
@@ -1066,7 +1068,7 @@ def get_model(
                 seed=continual_seed
             )
             class_num = len(class_order)
-        show_network_summary = config.model.show_network_summary
+        show_network_summary = bool(config.training.verbose) if hybrid_tmcl else config.model.show_network_summary
         weights_path = config.model.weights_path
         classifier_name = config.model.classifier_name
         classifier_kwargs = deepcopy(config.model.classifier_kwargs)
@@ -1390,7 +1392,7 @@ def get_model(
             continual_diffusion or restoring_dynamic_diffusion
             or (using_typed_model_config and selected_kwargs.get("num_classes") is None)
         )
-        # Hybrid TMCL keeps one full scheduled vocabulary; ordinary continual heads remain dynamic.
+        # A growing head receives its columns in the learner's task order.
         dataset_dimensions = {
             "num_classes": None if dynamic_vocabulary else class_num, 
             "image_size": image_shape[0], 

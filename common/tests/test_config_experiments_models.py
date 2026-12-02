@@ -1,19 +1,14 @@
-"""Exercise the six standalone YAML recipes through native factories and real updates.
-
-The tests use one synthetic RGB batch, never download a dataset, and do not run
-the example's full epoch budget or reporting/sampling workload.
-"""
+"""Exercise six configured diffusion model and wrapper combinations on one synthetic RGB batch."""
 
 from __future__ import annotations
 
 from copy import deepcopy
-from pathlib import Path
 import unittest
 
 import numpy as np
 import tensorflow as tf
 
-from common.config import Config, load_config
+from common.config import Config
 from common.dataloader import _resolve_dataset_options
 from common.model import get_model
 from common.runtime import configure_runtime
@@ -21,9 +16,6 @@ from diffusion import (
     DiTClassifier, DiffusionClassifier, DiffusionClassifierV2, DiffusionModel, 
     DiffusionTransformer, UNet, UNetClassifier
 )
-
-
-RECIPES = Path(__file__).resolve().parents[2] / "files" / "configs" / "experiments"
 
 
 class ConfigExperimentModelTests(unittest.TestCase):
@@ -36,10 +28,36 @@ class ConfigExperimentModelTests(unittest.TestCase):
         tf.keras.mixed_precision.set_global_policy("float32")
 
     def _config(self, recipe: str) -> Config:
-        """Load the actual delivered YAML and supply one prepared training batch."""
+        """Construct a bounded typed model and wrapper for a CIFAR-shaped training batch."""
 
-        config = load_config(RECIPES / (recipe + ".yaml"))
-        config.dataset.trainset_len = 1
+        family, _, version = recipe.partition("_clf_")
+        # Select a small typed network so implicit DiT and explicit U-Net routes both run.
+        if family == "dit":
+            network_name = "dit_classifier" if version else "diffusion_transformer"
+            network = {"patch_size": 8, "dim": 32, "depth": 2, "mha_num_heads": 2, "vit_block_mlp_ratio": 1.}
+            # Only the classifier family accepts a dedicated transformer classifier stack.
+            if version:
+                network.update(clf_depth=1, clf_mha_num_heads=2, clf_vit_block_mlp_ratio=1., force_global_avg_pooling=True)
+        else:  # Both convolutional models need a matched encoder and bottleneck.
+            network_name = "unet_classifier" if version else "unet"
+            network = {"widths": [16, 32], "block_depth": 1, "bottleneck_width": 32, "bottleneck_depth": 1, 
+                       "time_embedding_dim": 16, "label_embedding_dim": 8, "image_embedding_dim": 8}
+            # Bound classifier-only convolutional stages too.
+            if version:
+                network.update(clf_depth=1, clf_block_depth=1)
+        network.update(timesteps=8, use_cfg=True)
+        wrapper_name = {"": "diffusion_model", "v1": "diffusion_classifier", "v2": "diffusion_classifier_v2"}[version]
+        wrapper = {"test_steps": 2}
+        # Ensure V1 really trains classifier variables on this single synthetic batch.
+        if version == "v1":
+            wrapper.update(clf_loss_coef=.1, clf_train_class_input_type="null_class_only", mask_by_nulls=False)
+        config = Config(
+            dataset={"name": "cifar10", "trainset_len": 1}, 
+            model={"name": network_name, "wrapper_name": wrapper_name, "show_network_summary": False, 
+                   network_name: network, wrapper_name: wrapper}, 
+            optimizer={"schedule": "constant"}, 
+            training={"task": "joint" if version else "generation", "deterministic_ops": True, "seed": 42}
+        )
         configure_runtime(
             dtype_policy=config.training.dtype_policy, 
             deterministic_ops=config.training.deterministic_ops, seed=config.training.seed
@@ -56,7 +74,7 @@ class ConfigExperimentModelTests(unittest.TestCase):
 
     def _exercise(self, recipe: str, raw_type: type[tf.keras.Model], 
                   wrapper_type: type[tf.keras.Model]) -> None:
-        """Fit one batch with the loaded architecture, using both public V2 phases."""
+        """Fit one batch with the selected architecture, using both public V2 phases."""
 
         config = self._config(recipe)
         contract = _resolve_dataset_options(config, {})
@@ -75,7 +93,7 @@ class ConfigExperimentModelTests(unittest.TestCase):
         options.threading.private_threadpool_size = 1
         dataset = dataset.with_options(options)
 
-        # V2 owns two optimizers and two public fitting phases for every YAML epoch budget.
+        # V2 owns two optimizers and two public fitting phases.
         if isinstance(model, DiffusionClassifierV2):
             generator_variables = list(model.gen_trainable_variables)
             classifier_variables = list(model.clf_trainable_variables)
@@ -102,38 +120,38 @@ class ConfigExperimentModelTests(unittest.TestCase):
             history = model.fit(x=dataset, epochs=1, verbose=0).history
             self.assertEqual(int(model.optimizer.iterations.numpy()), iterations + 1)
             self._assert_changed(variables, before)
-            # The V1 YAML must train its classification objective as well as the denoiser.
+            # V1 must train its classification objective as well as the denoiser.
             if head_variables:
                 self._assert_changed(head_variables, head_before)
         self.assertTrue(history)
         self.assertTrue(all(np.isfinite(np.asarray(values)).all() for values in history.values()))
 
-    def test_dit_yaml_trains_one_diffusion_batch(self) -> None:
+    def test_dit_trains_one_diffusion_batch(self) -> None:
         """The generator recipe constructs the native transformer and denoising wrapper."""
 
         self._exercise("dit", DiffusionTransformer, DiffusionModel)
 
-    def test_dit_clf_v1_yaml_trains_one_joint_batch(self) -> None:
+    def test_dit_clf_v1_trains_one_joint_batch(self) -> None:
         """The V1 recipe constructs a transformer with the joint classifier wrapper."""
 
         self._exercise("dit_clf_v1", DiTClassifier, DiffusionClassifier)
 
-    def test_dit_clf_v2_yaml_trains_both_phases(self) -> None:
+    def test_dit_clf_v2_trains_both_phases(self) -> None:
         """The V2 recipe updates both transformer optimizer groups through public fit."""
 
         self._exercise("dit_clf_v2", DiTClassifier, DiffusionClassifierV2)
 
-    def test_unet_yaml_trains_one_diffusion_batch(self) -> None:
+    def test_unet_trains_one_diffusion_batch(self) -> None:
         """The generator recipe constructs the native convolutional denoising family."""
 
         self._exercise("unet", UNet, DiffusionModel)
 
-    def test_unet_clf_v1_yaml_trains_one_joint_batch(self) -> None:
+    def test_unet_clf_v1_trains_one_joint_batch(self) -> None:
         """The V1 recipe attaches the joint wrapper to the native U-Net classifier."""
 
         self._exercise("unet_clf_v1", UNetClassifier, DiffusionClassifier)
 
-    def test_unet_clf_v2_yaml_trains_both_phases(self) -> None:
+    def test_unet_clf_v2_trains_both_phases(self) -> None:
         """The V2 recipe updates both convolutional optimizer groups through public fit."""
 
         self._exercise("unet_clf_v2", UNetClassifier, DiffusionClassifierV2)
@@ -202,14 +220,15 @@ class ConfigExperimentModelTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "sparse integer labels"):
                     _resolve_dataset_options(None, {"model_name": family, "onehot_labels": True})
 
-    def test_hybrid_keeps_full_scheduled_vocabulary_without_changing_ordinary_continual(self) -> None:
-        """Only enabled hybrid training replaces dynamic growth with a fixed scheduled head."""
+    def test_hybrid_keeps_explicit_fixed_vocabulary_without_changing_ordinary_continual(self) -> None:
+        """An explicitly sized hybrid can restore its fixed head while ordinary continual DiT grows."""
 
         for enabled in (False, True):
             with self.subTest(hybrid=enabled):
                 config = self._config("dit_clf_v1")
                 config.training.task = "continual"
                 config.model.dit_classifier.depth = 3
+                config.model.kwargs = {**config.model.dit_classifier.kwargs(), "image_size": 32, "channels": 3, "num_classes": 4}
                 config.model.diffusion_classifier.use_ema = False
                 config.model.diffusion_classifier.test_network_name = "raw"
                 config.continually_learn.class_num = 4

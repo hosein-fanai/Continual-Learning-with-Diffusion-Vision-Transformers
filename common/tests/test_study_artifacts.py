@@ -45,6 +45,21 @@ class StudyArtifactTests(unittest.TestCase):
         production_test.write_text("value = 3\n", encoding="utf-8")
         self.assertIn("common/helpers/test.py", source_files(self.root))
 
+    def test_optional_nested_source_only_changes_explicit_fingerprints(self) -> None:
+        """Local campaign code must not change the identity of an ordinary fit."""
+
+        baseline = source_fingerprint(self.root)
+        package = self.root / "common/hpo"
+        package.mkdir()
+        module = package / "runner.py"
+        module.write_text("version = 1\n", encoding="utf-8")
+        requested = tuple(["common/hpo"])
+        first = source_fingerprint(self.root, additional_packages=requested)
+        self.assertIn("common/hpo/runner.py", first["files"])
+        module.write_text("version = 2\n", encoding="utf-8")
+        self.assertNotEqual(first, source_fingerprint(self.root, additional_packages=requested))
+        self.assertEqual(baseline, source_fingerprint(self.root))
+
     def test_requested_optional_source_is_required_and_excludes_snapshots(self) -> None:
         """Require explicitly requested optional source and exclude its generated snapshots from identity."""
 

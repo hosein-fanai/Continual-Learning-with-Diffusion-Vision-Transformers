@@ -59,6 +59,8 @@ class ImageGenerator(callbacks.Callback):
             Defaults to ``1`` (every epoch). For example, ``frequency=5`` samples
             after one-based epochs 5, 10, 15, and so on. Booleans and nonintegers
             are rejected.
+        verbose (bool): Report the sampling epoch, reverse steps and saved GIF path.
+            Defaults to ``True``.
         seed (int | None): Optional sampling seed reused at each epoch.
             Defaults to ``None``.
         **kwargs (Any): Arguments forwarded to ``tf.keras.callbacks.Callback``. The
@@ -116,8 +118,8 @@ class ImageGenerator(callbacks.Callback):
                 sample is generated after one-based epoch ``frequency``.
                 Defaults to ``1`` (every epoch). Booleans and nonintegers are
                 rejected before creating output directories.
-            verbose (bool): Whether model.sample reports progress. Defaults to
-                ``True``; GIF creation itself always receives verbose=0.
+            verbose (bool): Report the sampling epoch, reverse steps and saved GIF path.
+                Defaults to ``True``.
             seed (int | None): Optional seed forwarded to model sampling.
                 Defaults to ``None``.
                 None is forwarded unchanged to model.sample, leaving seed resolution to the
@@ -281,6 +283,14 @@ class ImageGenerator(callbacks.Callback):
         if (epoch + 1) % self.frequency != 0:
             return
 
+        # Associate the sampler's reverse-step output with its triggering epoch.
+        if self.verbose:
+            print(
+                f"Generating epoch {epoch + 1} "
+                f"images on {self.model.test_network_name}", 
+                flush=True
+            )
+        
         sample_kwargs = {
             "network_name": self.model.test_network_name, 
             "add_null_label": self.add_null_label, 
@@ -310,7 +320,7 @@ class ImageGenerator(callbacks.Callback):
                 ), 
                 frames1, 
                 frames2, 
-                verbose=0
+                verbose=self.verbose
             )
         # Sample only final images when no GIF frames are needed.
         else:
@@ -336,7 +346,11 @@ class ImageGenerator(callbacks.Callback):
             )
         # Display the grid directly when no artifact directory is configured.
         else:
-            plot_images(imgs, has_null_label=has_null_label, value_range=(0, 255))
+            plot_images(
+                imgs, 
+                has_null_label=has_null_label, 
+                value_range=(0, 255)
+            )
 
 
 # Bind the default callback and prepare its artifact prefix without sampling.
@@ -350,6 +364,7 @@ if __name__ == "__main__":
     network = DiffusionTransformer()
     model = DiffusionModel(network)
     callback = ImageGenerator()
+
     callback.set_model(model)
     callback.on_train_begin()
     callback.set_artifact_prefix("example")
@@ -358,6 +373,7 @@ if __name__ == "__main__":
     labels = tf.zeros(tuple([1]), dtype=tf.int32)
     output = network((images, timesteps, labels))
     callback.on_train_end()
+    
     print({
         "output_shape": tuple(output.shape), 
         "artifact_prefix": callback.artifact_prefix, 

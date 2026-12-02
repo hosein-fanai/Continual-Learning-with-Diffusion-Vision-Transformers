@@ -1,16 +1,13 @@
-"""Check source-style enforcement and the generated HPO notebook entry points.
+"""Check repository source-style enforcement.
 
 Synthetic Python files exercise documentation, branch comments, argument order,
 and token/AST formatting, import-spacing and docstring-spacing rules without rewriting strings or
 changing tuple values.
-Notebook generation runs in a temporary directory without launching training or
-overwriting the user's experiment notebooks.
 """
 
 from __future__ import annotations
 
 import ast
-import json
 import tempfile
 import unittest
 
@@ -21,7 +18,7 @@ from common import test as project_tests
 
 
 class SourceContractTests(unittest.TestCase):
-    """Verify that the maintained source and notebook contracts are enforced.
+    """Verify that the maintained source contracts are enforced.
 
     Attributes:
         _testMethodName (str): Test selected by the unittest runner.
@@ -493,45 +490,6 @@ class SourceContractTests(unittest.TestCase):
                         AssertionError, "function docstring must be followed by exactly one blank line"
                     ):
                         project_tests.assert_static_contracts()
-    def test_notebook_generator_covers_every_supported_search(self) -> None:
-        """Generate the complete HPO matrix and execute its setup cells locally.
-
-        Returns:
-            None: All generated task/model pairs match the runtime search spaces.
-        """
-
-        from common.hpo.hpo import SEARCH_SPACES
-        from files.notebooks.hpo import generate_notebooks
-
-
-        expected = {
-            (task, model)
-            for task, models in SEARCH_SPACES.items()
-            for model in models
-        }
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with patch.object(generate_notebooks, "ROOT", root):
-                generate_notebooks.main()
-            actual = set()
-            for path in root.rglob("*.ipynb"):
-                notebook = json.loads(path.read_text(encoding="utf-8"))
-                namespace = {}
-                code_cells = [cell for cell in notebook["cells"]
-                              if cell["cell_type"] == "code"]
-                setup_cells = [cell for cell in code_cells
-                               if cell["id"] in ("bootstrap", "setup")]
-                self.assertEqual([cell["id"] for cell in setup_cells], 
-                                 ["bootstrap", "setup"])
-                for cell in setup_cells:
-                    exec("".join(cell["source"]), namespace)
-                actual.add((namespace["TASK"], namespace["MODEL"]))
-                self.assertEqual(notebook["nbformat"], 4)
-                for cell in code_cells:
-                    compile("".join(cell["source"]), str(path), "exec")
-                    self.assertEqual(cell["outputs"], [])
-                    self.assertIsNone(cell["execution_count"])
-            self.assertEqual(actual, expected)
 
 
 # Support standalone execution as well as unittest discovery.

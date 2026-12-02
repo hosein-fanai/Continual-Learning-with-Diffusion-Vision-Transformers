@@ -24,6 +24,8 @@ import numpy as np
 import tensorflow as tf
 
 from common.continual_reporting import (
+    TaskAccuracyPruned, 
+    check_task_average_accuracy, 
     continual_metrics, 
     observed_max, 
     observed_mean, 
@@ -118,6 +120,24 @@ class ContinualReportingTests(unittest.TestCase):
     Attributes:
         _testMethodName (str): Selected method name maintained by unittest.
     """
+
+    def test_task_pruning_accepts_equality_and_records_a_strict_miss(self) -> None:
+        """A weak individual group survives when the mean reaches the exact cutoff."""
+
+        check_task_average_accuracy([.96, 1.0], .98)
+        with self.assertRaises(TaskAccuracyPruned) as failure:
+            check_task_average_accuracy([.959999, 1.0], .98)
+        self.assertEqual(failure.exception.task_count, 2)
+        self.assertEqual(failure.exception.task_accuracies, [.959999, 1.0])
+        self.assertEqual(failure.exception.accuracy, (.959999 + 1.0) / 2)
+        self.assertEqual(failure.exception.threshold, .98)
+
+    def test_task_pruning_requires_all_learned_group_accuracies(self) -> None:
+        """Missing and invalid measurements cannot supply the decision for a trial."""
+
+        for scores in ([], [1., np.nan], [1., np.inf], [.97, -.1], [1.01]):
+            with self.subTest(scores=scores), self.assertRaises(ValueError):
+                check_task_average_accuracy(scores, .98)
 
     def test_continual_metric_math_is_nan_aware(self) -> None:
         """A singleton acquisition row does not hide later observations.

@@ -8,7 +8,7 @@ Barlow scale and no projector reset; those are not silently mixed into defaults.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import ceil
 
 
@@ -18,8 +18,28 @@ class TMCLSettings:
 
     Zero epochs explicitly skip a phase for bounded checks or ablations.
     ``mi_weight=0`` selects the matched view-invariance baseline. Images are
-    clean model-coordinate inputs, not diffusion-corrupted inputs. No joint
-    classifier CE or denoising objective is implied by these settings.
+    clean model-coordinate inputs, not diffusion-corrupted inputs. The optional
+    ``consolidation_joint_loss_weight`` adds native primary CE and denoising
+    losses to the same selected-variable update; its default is zero.
+    ``consolidation_train_denoiser_head`` also permits the native prediction
+    head to learn during joint consolidation; it defaults to false.
+    Generated images are an explicit consolidation-only extension. Their rows
+    do not increase epoch lengths. ``backbone_scope="classifier"`` restricts
+    representation updates and modulation sites to native classifier blocks.
+    Optional ``modulation_blocks`` and ``trainable_blocks`` mappings select
+    independent 1-based encoder/classifier stage IDs instead of scope defaults.
+    Modulation sites must lie on the clean feature path. Training selections
+    can also include denoising-only blocks reached by the optional joint loss.
+    Native MNIST uses ``mnist_augmentation="translate"`` (up to two pixels per
+    axis); ``translate_rotate`` additionally allows rotation up to ten degrees.
+    Both digit policies preserve 28x28 grayscale geometry and avoid reflections.
+    A positive ``early_stopping_patience`` opts representation phases into
+    best-state restoration after that many consecutive non-improving checks.
+    Checks run every ``early_stopping_interval`` epochs. The accuracy gain
+    needed to reset patience is ``early_stopping_min_delta``, in fraction units.
+    Denoising loss is recorded separately from classifier checkpoint selection.
+    ``network_name`` selects which native weights receive semantic gradients.
+    The default is raw. Selecting ema requires a separate native EMA network.
     """
 
     pretrain_epochs: int = 250
@@ -36,6 +56,7 @@ class TMCLSettings:
     acquisition_min_learning_rate: float = 0.00001
     warmup_epochs: int = 10
     augmentation_views: int = 4
+    mnist_augmentation: str = "translate"
     projector_hidden: int = 2048
     projector_dim: int = 2048
     predictor_hidden: int = 2048
@@ -51,17 +72,30 @@ class TMCLSettings:
     redundancy_weight: float = 0.005
     modulation_init_std: float = 0.02
     reset_projectors: bool = True
+    consolidation_use_generated_replay: bool = False
+    consolidation_joint_loss_weight: float = 0.0
+    consolidation_train_denoiser_head: bool = False
+    backbone_scope: str = "all"
+    modulation_blocks: dict[str, list[int]] | None = None
+    trainable_blocks: dict[str, list[int]] | None = None
     seed: int = 101
+    network_name: str = field(default="raw", kw_only=True)
+    early_stopping_patience: int = field(default=0, kw_only=True)
+    early_stopping_interval: int = field(default=1, kw_only=True)
+    early_stopping_min_delta: float = field(default=.001, kw_only=True)
 
     def __post_init__(self) -> None:
         """Reject ambiguous counts and unsupported branch combinations."""
 
-        for name in ("pretrain_epochs", "acquisition_epochs", "consolidation_epochs", "warmup_epochs"):
+        # Only native student branches can own semantic gradients.
+        if self.network_name not in ("raw", "ema"):
+            raise ValueError("TMCL network_name must be raw or ema.")
+        for name in ("pretrain_epochs", "acquisition_epochs", "consolidation_epochs", "warmup_epochs", "early_stopping_patience"):
             value = getattr(self, name)
             # Update budgets must count complete epochs exactly.
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a nonnegative integer.")
-        for name in ("batch_size", "augmentation_views", "projector_hidden", "projector_dim", "predictor_hidden"):
+        for name in ("batch_size", "augmentation_views", "projector_hidden", "projector_dim", "predictor_hidden", "early_stopping_interval"):
             value = getattr(self, name)
             # Correlation and view pairing need nontrivial batch/view dimensions.
             minimum = 2 if name in ("batch_size", "augmentation_views") else 1
@@ -71,6 +105,9 @@ class TMCLSettings:
         # State-invariance choices name distinct, explicitly implemented objectives.
         if self.si_method not in ("cassle", "pnr") or self.si_objective not in ("barlow", "ghosh"):
             raise ValueError("SI requires cassle/pnr and barlow/ghosh objective names.")
+        # Digit policies name distinct label-preserving transforms, independently of view count.
+        if self.mnist_augmentation not in ("translate", "translate_rotate"):
+            raise ValueError("mnist_augmentation must be translate or translate_rotate.")
         # A phase without either representation objective cannot update its encoder.
         if self.vi_weight == 0 and self.mi_weight == 0:
             raise ValueError("At least one of VI and MI must be enabled.")
@@ -90,6 +127,36 @@ class TMCLSettings:
         # Session reset policy is a scientific choice, never a truthy string.
         if type(self.reset_projectors) is not bool:
             raise TypeError("reset_projectors must be boolean.")
+        # Replay changes the consolidation population and must be an explicit boolean.
+        if type(self.consolidation_use_generated_replay) is not bool:
+            raise TypeError("consolidation_use_generated_replay must be boolean.")
+        # Scope names identify exactly which native blocks may change during TMCL.
+        if self.backbone_scope not in ("all", "classifier"):
+            raise ValueError("backbone_scope must be all or classifier.")
+        # Opening the output head is an explicit denoising extension, never classifier-only training.
+        if type(self.consolidation_train_denoiser_head) is not bool:
+            raise TypeError("consolidation_train_denoiser_head must be boolean.")
+        # A trainable denoising head requires an actual joint consolidation update.
+        if self.consolidation_train_denoiser_head and (
+                self.consolidation_joint_loss_weight == 0 or self.consolidation_epochs == 0
+                or self.backbone_scope == "classifier"):
+            raise ValueError("consolidation_train_denoiser_head requires joint consolidation and backbone_scope=all.")
+        for name in ("modulation_blocks", "trainable_blocks"):
+            selection = getattr(self, name)
+            # None deliberately inherits the configured backbone scope.
+            if selection is None:
+                continue
+            # Stage IDs identify actual native blocks, rather than arbitrary scalar tuning values.
+            if (not isinstance(selection, dict)
+                    or any(branch not in ("encoder", "classifier") for branch in selection)
+                    or any(not isinstance(stages, list)
+                           or any(type(stage) is not int or stage < 1 for stage in stages)
+                           for stages in selection.values())):
+                raise ValueError(f"{name} must map encoder/classifier to lists of 1-based integer stage IDs.")
+            # Enabled objectives cannot silently degenerate into absent modulations or head-only training.
+            if not any(selection.values()) and (name == "trainable_blocks" or self.mi_weight != 0):
+                raise ValueError(f"{name} must select at least one block for the enabled objectives.")
+            object.__setattr__(self, name, {branch: list(stages) for branch, stages in selection.items()})
         # Named reproducible streams require an exact integer master seed.
         if type(self.seed) is not int:
             raise TypeError("seed must be an integer.")

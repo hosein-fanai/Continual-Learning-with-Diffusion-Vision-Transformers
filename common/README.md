@@ -1,8 +1,8 @@
 # Common experiment APIs
 
 `common` is the orchestration layer. It prepares data, constructs and compiles
-models, runs training, performs reporting, and coordinates continual learning
-and HPO. Neural-network implementations remain in `autoencoder` and
+models, runs training, produces reports, and coordinates continual learning.
+Neural-network implementations remain in `autoencoder` and
 `diffusion`.
 
 ## Local initialization
@@ -26,9 +26,8 @@ Hosted notebooks run their shared setup cell before calling it.
 
 Use a `Config` for new experiments and `main` when all stages are needed:
 
-Self-contained YAML recipes for DiT/U-Net generation and classifiers, legacy
-classifier replay, distillation combinations, and optional TMCL are listed in
-[the experiment config guide](../files/configs/EXPERIMENTS.md). Execute one with
+The [configuration guide](../files/configs/README.md) describes the model,
+training and continual-learning settings. Run your YAML file with
 `python __main__.py config.yaml --train` from the project root.
 
 ```python
@@ -66,7 +65,6 @@ evaluations = report(config, history, model, trainset, valset)
 | Fit a model | `common.train.train_model` | Plain metric-history mapping |
 | Evaluate/save reports | `common.train.report` | Evaluation mapping |
 | Continual learning | `common.learner.continually_learn` | Task accuracies or details |
-| Hyperparameter search | `common.hpo.hpo.run_hpo` | Resumable Optuna study |
 
 Config mode and direct-keyword mode remain supported. Config mode is preferred
 because dimensions, optimizer schedules, paths, progressive training, and
@@ -716,8 +714,6 @@ descriptors cannot resume into the corrected training semantics; historical
 checkpoints and weight-only loading remain unchanged. Conditional VAE task
 seed, reparameterization seed and observed classes are authenticated and
 restored before topology validation, independently of the initial model seed.
-HPO uses search-space version **14** and separately seals
-`training_semantics_version=4`; missing or older semantics require a new study.
 
 Checkpoint discovery may fall back past an incomplete or corrupt `task-NNNN`
 directory. Before fitting, the learner rejects any occupied destination for a
@@ -774,17 +770,13 @@ Dynamic class growth uses reconstruction at task boundaries and preserves
 existing class weights and matching optimizer state; slots whose shapes change
 start from their initial values. Raw post-build `add_class()` remains unsupported.
 
-## Hyperparameter optimization
-
-See [the HPO package guide](hpo/README.md) for the search API, runners, GPU routing, pruning and dedicated tests.
-
 ## Supporting modules
 
 `python common/test.py` runs source contracts, registered-class/embedded checks,
 and every maintained `tests` directory in separate processes. Run
 `python common/test.py --list` to inspect discovery without TensorFlow imports.
-For focused checks, use `python common/test.py --tests-only --directory common/tests`
-or select `common/hpo/tests`. Directory selections may be repeated. See the
+For focused checks, use `python common/test.py --tests-only --directory common/tests`.
+Directory selections may be repeated. See the
 [repository validation guide](../README.md#validation) for execution semantics
 and coverage checks.
 
@@ -796,7 +788,7 @@ and coverage checks.
 | `masked_loss.py` | Prefix-masked MAE/MSE losses |
 | `callbacks/lr_logger.py` | `LrLogger`: effective learning-rate logging |
 | `callbacks/decoder_accuracy.py` | `DecoderAccuracy`: conditional sample classification accuracy |
-| `utils.py` | Plots, GIFs, CSV/NumPy persistence, and HPO logs |
+| `utils.py` | Plots, GIFs, and CSV/NumPy persistence |
 
 `plot_images(imgs, row=1, col=11, has_null_label=False, show_images=True,
 save_path=None, titles=None, value_range=None)` accepts every argument by position

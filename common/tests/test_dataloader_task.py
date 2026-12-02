@@ -19,7 +19,6 @@ import numpy as np
 
 from common.config import Config
 from common.dataloader import get_datasets, load_mnist, preprocess_dataset
-from common.hpo.hpo import run_hpo
 from common.learner import _load_continual_arrays, continually_learn
 from common.model import get_model
 
@@ -144,7 +143,7 @@ class DatasetTaskValidationTests(unittest.TestCase):
 
         load_mnist.assert_not_called()
 
-    def test_mutated_config_and_hpo_tasks_use_native_type_errors(self) -> None:
+    def test_mutated_config_tasks_use_native_type_errors(self) -> None:
         """Every task-bearing entry point lets string operations reject mutation.
 
         Returns:
@@ -164,9 +163,6 @@ class DatasetTaskValidationTests(unittest.TestCase):
                         entry_point(config)
 
         load_mnist.assert_not_called()
-
-        with self.assertRaises(AttributeError):
-            run_hpo(None, "cnn", n_trials=1)
 
     def test_direct_vae_preprocessing_follows_reconstruction_activation(self) -> None:
         """Keep direct VAE targets in the configured reconstruction range.

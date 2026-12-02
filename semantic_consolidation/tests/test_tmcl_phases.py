@@ -38,7 +38,7 @@ def _values(variables: list[tf.Variable]) -> list[np.ndarray]:
     return [variable.numpy().copy() for variable in variables]
 
 
-def make_rgb_wrapper(num_classes: int = 2) -> tf.keras.Model:
+def make_rgb_wrapper(num_classes: int | None = 2, use_ema: bool = False, test_network_name: str = "raw") -> tf.keras.Model:
     """Construct a tiny RGB DiT wrapper through the existing Config/model factory."""
 
     config = Config()
@@ -61,7 +61,7 @@ def make_rgb_wrapper(num_classes: int = 2) -> tf.keras.Model:
         "clf_ln_no_adaptation": True, "build": True
     }
     config.model.wrapper_kwargs = {
-        "use_ema": False, "test_network_name": "raw", "test_steps": 2, 
+        "use_ema": use_ema, "test_network_name": test_network_name, "test_steps": 2, 
         "modify_first_t": False, "test_noisified_min_timesteps": 0, 
         "test_noisified_max_timesteps": 0
     }

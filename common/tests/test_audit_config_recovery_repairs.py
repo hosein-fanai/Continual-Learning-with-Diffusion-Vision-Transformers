@@ -1,4 +1,4 @@
-"""Independent preprocessing and exact-byte recovery oracles from the H100 audit."""
+"""Independent exact-byte recovery oracles from the H100 audit."""
 
 import hashlib
 import unittest
@@ -6,67 +6,11 @@ import unittest
 import ml_dtypes
 import numpy as np
 
-from common.dataloader import _resolve_dataset_options
-from common.hpo.hpo import _build_trial_config
 from common.recovery import _array_recovery_descriptor
-from common.hpo.tests import test_hpo as hpo_fixtures
 
 
 class AuditConfigRecoveryRepairTests(unittest.TestCase):
-    """Check configuration boundaries without loading datasets or training models."""
-
-    def _config(self, task: str, model: str) -> object:
-        """Build a deterministic two-class-first-task MNIST trial."""
-
-        return _build_trial_config(
-            hpo_fixtures._SuggestionTrial(), task, model, 
-            "cifar10" if model == "pretrained" else "mnist", 
-            epochs=1, results_path="unused-audit-regression", 
-            class_num=4 if task == "continual" else None, 
-            task_size=2 if task == "continual" else 1, seed=3
-        )
-
-    def test_all_continual_diffusion_families_keep_raw_loader_coordinates(self) -> None:
-        """Every declared continual diffusion family passes the actual loader guard."""
-
-        for model in (
-            "diffusion_transformer", "dit_classifier", "dit_decoder", 
-            "dit_encoder_decoder", "dit_encoder_decoder_classifier", 
-            "unet", "unet_classifier"
-        ):
-            with self.subTest(model=model):
-                config = self._config("continual", model)
-                self.assertIsNone(config.dataset.preprocess)
-                self.assertIsNone(_resolve_dataset_options(config, {})["preprocess"])
-                self.assertEqual(config.model.classifier_name, "cnn")
-                config.dataset.preprocess = "min-max"
-                with self.assertRaisesRegex(ValueError, "Diffusion datasets require"):
-                    _resolve_dataset_options(config, {})
-
-    def test_other_family_preprocessing_contracts_remain_unchanged(self) -> None:
-        """Generator, VAE and standalone classifier configurations retain their units."""
-
-        cases = [
-            ("generation", "diffusion_transformer", None), 
-            ("generation", "dit_decoder", None), 
-            ("generation", "dit_encoder_decoder", None), 
-            ("generation", "unet", None), 
-            ("generation", "vae", "min-max"), 
-            ("joint", "vae_classifier", "min-max"), 
-            ("continual", "vae", "normalize"), 
-            ("continual", "vae_classifier", "normalize"), 
-            ("classification", "cnn", "min-max"), 
-            ("classification", "dnn", "normalize"), 
-            ("classification", "pretrained", None), 
-            ("continual", "cnn", "min-max"), 
-            ("continual", "dnn", "normalize"), 
-            ("continual", "pretrained", None)
-        ]
-        for task, model, expected in cases:
-            with self.subTest(task=task, model=model):
-                config = self._config(task, model)
-                self.assertEqual(config.dataset.preprocess, expected)
-                self.assertEqual(_resolve_dataset_options(config, {})["preprocess"], expected)
+    """Check checkpoint array fingerprints without loading datasets or training models."""
 
     def _assert_descriptor(self, array: np.ndarray) -> None:
         """Assemble the documented hash independently from exact C-order bytes."""

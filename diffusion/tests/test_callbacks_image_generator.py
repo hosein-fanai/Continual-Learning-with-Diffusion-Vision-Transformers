@@ -210,7 +210,7 @@ def run_self_tests() -> dict[str, str]:
         )
         np.testing.assert_array_equal(gif_args[1][0], np.full_like(display_pixels, .25))
         np.testing.assert_array_equal(gif_args[2][0], np.ones_like(display_pixels))
-        assert gif_kwargs == {"verbose": 0}
+        assert gif_kwargs == {"verbose": True}
         plot_args, plot_kwargs = saved_plot_mock.call_args
         np.testing.assert_array_equal(plot_args[0], display_pixels)
         assert plot_kwargs["value_range"] == (0, 255)
@@ -245,7 +245,8 @@ def run_self_tests() -> dict[str, str]:
         shown_saving_callback = ImageGenerator(
             show_images=True, 
             save_gifs=True, 
-            results_path=temporary_directory 
+            results_path=temporary_directory, 
+            verbose=False
         )
         shown_sample = Mock(return_value=(display_pixels, [], []))
         shown_saving_callback.set_model(SimpleNamespace(
@@ -270,10 +271,11 @@ def run_self_tests() -> dict[str, str]:
             eta=0.0, 
             return_x_ts=True, 
             return_x0s=True, 
-            verbose=True, 
+            verbose=False, 
             seed=None
         )
         assert shown_gif_mock.call_count == 1
+        assert shown_gif_mock.call_args.kwargs["verbose"] is False
         assert shown_plot_mock.call_args.kwargs["show_images"] is True
         assert shown_plot_mock.call_args.kwargs["has_null_label"] is False
 

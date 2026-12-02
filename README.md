@@ -40,7 +40,6 @@ Keras models as their canonical Python classes.
 - [TensorFlow Docker command guide](#tensorflow-docker-command-guide)
 - [How the diffusion API fits together](#how-the-diffusion-api-fits-together)
 - [Configuration-driven experiments](#configuration-driven-experiments)
-- [Hyperparameter optimization](#hyperparameter-optimization)
 - [Class-incremental learning](#class-incremental-learning)
 - [Semantic consolidation](#semantic-consolidation)
 - [Directory guide](#directory-guide)
@@ -239,12 +238,6 @@ The project's default result trees sit under `files/results`. Ordinary training 
 enable `training.tensorboard` to write TensorBoard logs. If you configured a
 different `training.tensorboard_path` or result directory, change `--logdir` to
 the matching path inside the container.
-
-For HPO-only logs, use this alternative instead of the command above:
-
-~~~powershell
-docker exec -it -w /workspace tf_env_220 tensorboard --logdir=/workspace/files/results/hpo/_tb --host=0.0.0.0 --port=6006
-~~~
 
 Start only one TensorBoard process on port 6006 at a time. Port publishing makes
 the service reachable after you start it. TensorBoard launched with `docker exec`
@@ -588,7 +581,6 @@ The public orchestration surface is intentionally small:
 | Reporting | `common.train.report(config, history, model, trainset, valset)` |
 | All stages | `common.train.main(config)` |
 | Continual learning | `common.learner.continually_learn(config)` |
-| HPO | `common.hpo.hpo.run_hpo(...)` |
 
 See [`common/README.md`](common/README.md) for the concise API guide. Exact
 configuration fields and compatibility keywords remain documented in the
@@ -622,63 +614,6 @@ image display during training and disabled save/TensorBoard/checkpoint outputs.
 Set `training.fit_method="fit_progressively"` with `training.stage_tasks` and
 the desired stage controls to use the diffusion wrapper's existing progressive
 trainer; the default `"fit"` path is unchanged.
-
-## Hyperparameter optimization
-
-The HPO runner exposes the supported search spaces through one API:
-
-```python
-from common.hpo.hpo import SEARCH_SPACES, run_hpo
-
-
-study = run_hpo(
-    task="generation", 
-    model_name="unet", 
-    dataset_name="CIFAR10", 
-    n_trials=30, 
-    epochs=50, 
-    results_path="files/results/hpo", 
-    fit_method="fit_progressively", 
-    fit_kwargs={
-        "stage_tasks": "timesteps_only", 
-        "stages_num": 4, 
-        "stage_epochs": 5, 
-        "final_epochs": 5
-    }
-)
-```
-
-Each Optuna trial first writes and reloads a YAML config, then uses
-`common.train` for data, construction, training, and reports. Trial directories
-contain weights, resolved config, enabled plots/images/GIFs, CSVs, and objective
-values. TensorBoard event filenames encode every optimized value and the event
-itself records the full name/value mapping. Continual trials additionally log
-every epoch under task/class/phase namespaces and write final validation/test
-continual metrics. Joint models default to a two-objective Pareto study;
-`objective_metrics` and matching `objective_directions` select one or more
-other objectives. Continual objectives are read only from validation continual
-metrics and default to maximizing `final_average_accuracy`.
-
-VAE generation objectives compare fixed validation reconstruction MSE, and
-diffusion objectives compare unweighted validation `noise_loss` (input
-reconstruction MSE in swap mode). Sampled training losses and KL coefficients
-do not change the scoring units. These are reconstruction/denoising proxies;
-continual validation accuracy measures the usefulness of generated replay.
-
-For a teacher-distilled class-incremental architecture search, use
-`task="continual"`, `model_name="diffusion_classifier"`, and
-`use_distillation=True`. This umbrella space conditionally searches the DiT,
-encoder-decoder DiT, and U-Net classifier families together with their
-optimizer, diffusion, distillation, and replay choices. Dataset, split, seed,
-task schedule, training budget, and validation objective remain fixed across
-trials so their scores stay comparable.
-
-Study state, the sampler state, and per-trial continual task checkpoints are
-resumable by passing the existing study directory to `resume_from`. The saved
-study specification is checked before continuation, and a trial interrupted
-inside a continual task restarts only that task from its preceding committed
-boundary. Study summaries are mirrored to `trials.csv`. Dataset-specific study
-directories prevent runs on CIFAR-10 and CIFAR-100 from sharing state.
 
 ## Class-incremental learning
 
@@ -730,8 +665,7 @@ distillation token trains task one as the student, then uses an independent
 frozen snapshot of each completed `snapshot_network_name` branch (`"raw"` or
 `"ema"`) as the next task's teacher. EMA snapshots require EMA to be enabled.
 This works with ordinary or progressive fitting and with both V1 and V2
-wrappers; HPO enables the same lifecycle with
-`run_hpo(..., use_distillation=True)`.
+wrappers.
 
 `continually_learn.seed` is the authoritative master seed and is propagated to
 the schedule, data, model/layer initialization, task shuffling, replay,
@@ -772,8 +706,7 @@ already-selected pool; its `null` default changes nothing. The named
 whereas an explicit `strategy: reservoir` with `baseline: null` preserves the
 `insert_num` sampled-insertion ablation.
 
-Direct mode remains useful with an existing classifier template or runtime
-model object:
+For direct mode, supply the path to your saved CIFAR-10 classifier template.
 
 ```python
 from common.dataloader import load_cifar10
@@ -783,7 +716,7 @@ from common.learner import continually_learn
 accuracies = continually_learn(
     class_num=10, 
     load_dataset_fn=load_cifar10, 
-    tuned_model_path="files/models/hyperas/cifar10_cnn_model_00.h5", 
+    tuned_model_path="path/to/cifar10_cnn.keras", 
     use_buffer=True, 
     buffer_kwargs={
         "maxlen": 10_000, 
@@ -795,7 +728,7 @@ accuracies = continually_learn(
 )
 ```
 
-The `hp-tuned` template path keeps every learned non-output-layer weight and
+Loading a classifier template keeps every learned non-output-layer weight and
 replaces only the output head. With `use_loaded_opt=True`, the new model receives
 a fresh optimizer reconstructed from the saved optimizer configuration; slots
 and iteration state are not transferred, and an uncompiled saved model is
@@ -837,9 +770,11 @@ class-conditioning inputs.
 The shared YAML API exposes `semantic_consolidation.enabled` (default `false`)
 and `method` (default `hybrid`). Enabled `hybrid` adds a current-real-image TMCL
 session after each ordinary continual task, preserving its configured replay and
-distillation. Evaluation and the next teacher snapshot follow consolidation.
-Hybrid uses a fixed full-vocabulary head and saves ordinary and semantic state
-together at completed task boundaries.
+distillation. `hybrid_v2` combines joint training and view invariance on task
+one, then runs acquisition and consolidation. Later tasks run acquisition and
+consolidation with optional joint supervision. Both hybrid schedules support
+a growing head with `model.kwargs.num_classes: null` and save ordinary and
+semantic state together at completed task boundaries.
 
 `standalone` runs only TMCL representation phases and separate frozen linear/kNN
 readouts. Its probes use all scheduled-class training labels, including future
@@ -850,18 +785,16 @@ and raw weights without EMA. Recovery is at completed task/session boundaries.
 This is a DiT/TensorFlow adaptation; hybrid is an additional experiment method.
 Passing implementation tests does not establish reproduction of the paper's
 ConViT benchmarks or improved retention. See the
-[semantic API introduction](semantic_consolidation/README.md),
-[mathematical and implementation guide](semantic_consolidation/TMCL.md), and
-[single-YAML recipes](files/configs/EXPERIMENTS.md#optional-semantic-consolidation).
+[objective definitions](semantic_consolidation/README.md#objective-definitions-and-provenance) and
+[continual training schedules](semantic_consolidation/README.md#continual-dit-clf-schedules).
 
 ## Directory guide
 
 Project artifacts live under `files/`: `configs/`, `data/`, `gifs/`, `models/`,
 `notebooks/`, `others/`, `results/`, and `thesis/`. Run command examples from the repository
-root. Notebook examples and HPO runners live in `files/notebooks/`; source
+root. Notebook examples live in `files/notebooks/`. Source
 directories such as `diffusion/models/` and `semantic_consolidation/`
 remain separate.
-Frozen campaigns bind source-file hashes; reproducing them requires the matching source.
 
 - [`common/`](common/README.md): configuration, datasets, continual learner,
   replay buffer, losses, callbacks, plotting, and the training pipeline.
@@ -873,7 +806,7 @@ Frozen campaigns bind source-file hashes; reproducing them requires the matching
 - [`files/gifs/`](files/gifs/): saved animations.
 - [`files/models/`](files/models/README.md): checkpoints and legacy model artifacts; this
   is not the `diffusion.models` source package.
-- [`files/notebooks/`](files/notebooks/README.md): exploratory, archived, and HPO experiments.
+- [`files/notebooks/`](files/notebooks/README.md): exploratory and archived experiments.
 - [`files/others/`](files/others/): supporting research figures and reference material.
 - [`files/results/`](files/results/README.md): generated run artifacts and reports.
 - [`files/thesis/`](files/thesis/): thesis drafts, references, and source documents.
@@ -897,8 +830,8 @@ examples and the [shared orchestration guide](common/README.md) for supported bo
 ```mermaid
 flowchart TB
     accTitle: Shared experiment execution flow
-    accDescr: Configuration feeds data and model construction. Training drives wrappers and raw networks, then reports measurements and saves recovery state. HPO invokes the same pipeline.
-    hpo[HPO or notebook] --> config[Config and runtime]
+    accDescr: Configuration feeds data and model construction. Training drives wrappers and raw networks, then reports measurements and saves recovery state.
+    notebook[Notebook] --> config[Config and runtime]
     config --> data[Dataset preparation]
     config --> factory[Model factory]
     data --> train[Shared trainer]
@@ -916,23 +849,17 @@ classifier/generator bundle. `train_model` dispatches ordinary, progressive,
 V2 phase, teacher, or continual fitting; `report` consumes the resulting history
 and model using the same label, dtype, and branch conventions.
 
-HPO saves trial configurations and calls this pipeline. The coordinator alone
-owns Optuna storage; parallel workers own independent TensorFlow processes.
-The named joint-classifier profile binds its declared numeric search ranges
-to the same settings used for sampling. Scientific source identities and search
-versions belong to the saved experiment; changing source does not authorize
-rewriting the identity of earlier measurements.
-
 ### 🔁 Continual and semantic phases
 
 ```mermaid
 flowchart LR
     accTitle: Continual task boundary ownership
-    accDescr: Ordinary continual tasks prepare current and replay examples, train with independent teachers, optionally run post-task hybrid TMCL on current real images, evaluate seen classes, and commit recoverable state. Hybrid keeps a fixed full vocabulary.
+    accDescr: The default hybrid schedule performs a joint fit and semantic phases on each task. Hybrid v2 combines joint training and view invariance on the first task and goes directly to acquisition and consolidation on later tasks.
     schedule[Resolved task schedule] --> boundary[Class and teacher boundary]
     boundary --> pool[Current and replay pool]
     pool --> fit[Joint training]
-    fit --> semantic[TMCL when hybrid is enabled]
+    fit --> semantic[TMCL when a hybrid method is enabled]
+    pool -->|Later hybrid_v2 tasks| semantic
     semantic --> evaluate[Seen-class evaluation]
     evaluate --> commit[Committed checkpoint]
     commit --> boundary
@@ -941,13 +868,12 @@ flowchart LR
 The learner owns original-to-dense label mappings, completed-task teachers,
 replay exposure, task results, and checkpoints. Diffusion wrappers own noisy
 inputs, losses, gradients, EMA, sampling, and their random streams. Raw networks
-own tensor transformations and feature/head routing. Enabled hybrid TMCL uses
-`HybridTMCL` at completed ordinary fits, with current real images and separate
-semantic optimizers. Its fixed full-vocabulary geometry preserves those optimizer
-moments across tasks. `TMCLTrainer` owns acquisition, consolidation and optional
+own tensor transformations and feature/head routing. Both hybrid schedules use
+`HybridTMCL` for the semantic phases and their task-boundary checkpoints.
+`TMCLTrainer` owns acquisition, consolidation and optional
 state invariance. Standalone TMCL instead uses its own session loop and frozen
 readouts, without ordinary replay/distillation fitting. The objectives and
-adaptations are documented in [TMCL.md](semantic_consolidation/TMCL.md).
+adaptations are documented in the [semantic consolidation guide](semantic_consolidation/README.md#objective-definitions-and-provenance).
 
 ### 📐 Contracts between components
 
@@ -981,7 +907,6 @@ consistent with the actual source rather than inventing a second API.
 | [autoencoder/variational_autoencoder.py](autoencoder/variational_autoencoder.py) | Dense variational autoencoder with optional class conditioning and replay. |
 | [common/argument_saver.py](common/argument_saver.py) | Keras serialization mixins that retain constructor arguments. |
 | [common/callbacks/decoder_accuracy.py](common/callbacks/decoder_accuracy.py) | Epoch callback for measuring the class fidelity of VAE generations. |
-| [common/hpo/callbacks/hpo_guard.py](common/hpo/callbacks/hpo_guard.py) | Stop numerically divergent fits without ranking finite HPO candidates. |
 | [common/callbacks/lr_logger.py](common/callbacks/lr_logger.py) | Record an optimizer's effective learning rate in Keras epoch logs. |
 | [common/callbacks/plateau_lr.py](common/callbacks/plateau_lr.py) | Plateau controls for mutable rates and a monotonically advancing cosine clock. |
 | [common/config.py](common/config.py) | Typed experiment configuration, schedule resolution, and safe YAML persistence. |
@@ -990,13 +915,9 @@ consistent with the actual source rather than inventing a second API.
 | [common/dataloader.py](common/dataloader.py) | MNIST/CIFAR loading, preprocessing, limiting, and TensorFlow dataset helpers. |
 | [common/experiment.py](common/experiment.py) | Define reproducible paired-stream experiments and analyze final run outcomes. |
 | [common/gradients.py](common/gradients.py) | Apply policy-aware gradients in custom TensorFlow training steps. |
-| [common/hpo/hpo.py](common/hpo/hpo.py) | Persistent Optuna optimization through the shared Config training pipeline. |
-| [common/hpo/hpo_process.py](common/hpo/hpo_process.py) | Small process and lock helpers for a single Optuna coordinator. |
-| [common/hpo/hpo_profiles.py](common/hpo/hpo_profiles.py) | Explicit, bounded recipes layered on the common HPO configuration API. |
-| [common/hpo/hpo_worker.py](common/hpo/hpo_worker.py) | Train one saved HPO configuration in a fresh TensorFlow process. |
 | [common/keras_compat.py](common/keras_compat.py) | Small Keras 3 bridges shared by project models and diagnostics. |
 | [common/keras_registry.py](common/keras_registry.py) | Register lazy and canonical Keras custom objects for project deserialization. |
-| [common/learner.py](common/learner.py) | Class-incremental experiment orchestration shared by Config and HPO APIs. |
+| [common/learner.py](common/learner.py) | Class-incremental experiment orchestration for configuration-driven and direct training. |
 | [common/masked_loss.py](common/masked_loss.py) | Serializable MAE/MSE losses for comparing predictions with target prefixes. |
 | [common/mechanistic.py](common/mechanistic.py) | Mechanistic and replay-quality measurements for continual experiments. |
 | [common/model.py](common/model.py) | Construct, compile, initialize, and copy the project's model families. |
@@ -1053,7 +974,6 @@ consistent with the actual source rather than inventing a second API.
 | [diffusion/models/wrapper/diffusion_classifier_v2.py](diffusion/models/wrapper/diffusion_classifier_v2.py) | Separate generator and discriminator optimization for diffusion classifiers. |
 | [diffusion/models/wrapper/diffusion_model.py](diffusion/models/wrapper/diffusion_model.py) | Training, evaluation, EMA, noising, and sampling for raw diffusion networks. |
 | [diffusion/schedulers.py](diffusion/schedulers.py) | Diffusion noise schedules. |
-| [files/notebooks/hpo/generate_notebooks.py](files/notebooks/hpo/generate_notebooks.py) | Build the task/model matrix of thin configuration-driven HPO notebooks. |
 | [files/notebooks/init.py](files/notebooks/init.py) | Canonical first-cell source, checkout/path setup, and runtime verification/preparation before scientific imports. |
 | [semantic_consolidation/__init__.py](semantic_consolidation/__init__.py) | Public TMCL settings and lazy native trainer import. |
 | [semantic_consolidation/augmentation.py](semantic_consolidation/augmentation.py) | Stateless TensorFlow image augmentation from TMCL, Appendix A. |
@@ -1073,13 +993,12 @@ consistent with the actual source rather than inventing a second API.
 | Area | Responsibility and validation scope |
 | --- | --- |
 | [common/tests](common/tests) | Data/configuration, training, replay/teachers, growth, precision, metrics, serialization, recovery, process and source-contract regressions. |
-| [common/hpo/tests](common/hpo/tests) | HPO search, workers, pruning, storage, recovery, admission and notebook-runner regressions. |
 | [semantic_consolidation/tests](semantic_consolidation/tests) | TMCL objectives/gradients, augmentation, DiT adapter, phase ownership, optimizers, readouts, trainer and checkpoint state. |
 | [files/notebooks/tests](files/notebooks/tests) | Notebook startup and shared initialization, runtime detection and dependency preparation. |
 | [autoencoder/tests](autoencoder/tests) | VAE input-boundary regression cases; embedded model self-tests are also registered in common/test.py. |
 | [diffusion/tests](diffusion/tests) | Separate model, layer, callback, metric and scheduler suites, also registered in common/test.py. |
 | [common/test.py](common/test.py) | Source contracts, registered-class coverage/embedded checks, and discovery of every maintained tests directory in separate processes. |
-| [notebooks](files/notebooks/README.md) | Shared initialization and example research workflows, including dedicated HPO runners. |
+| [notebooks](files/notebooks/README.md) | Shared initialization and example research workflows. |
 | [files/configs](files/configs/README.md) | YAML configurations consumed by common.config, including generation, continual learning, TMCL and hybrid recipes. |
 | [files/data](files/data/README.md), [files/models](files/models/README.md), [files/results](files/results/README.md) | Data, trained state and measured artifacts. |
 | [requirements.txt](requirements.txt), [.devcontainer](.devcontainer/README.md), [Docker commands](#tensorflow-docker-command-guide) | Dependency pins, optional container setup and environment operation. An existing verified notebook container is reused for checks. |
@@ -1113,7 +1032,7 @@ Inspect the inventory without importing TensorFlow, or run a focused selection:
 
 ```powershell
 python common/test.py --list
-python common/test.py --tests-only --directory common/hpo/tests
+python common/test.py --tests-only --directory common/tests
 python common/test.py --tests-only --directory diffusion/tests --directory semantic_consolidation/tests
 ```
 

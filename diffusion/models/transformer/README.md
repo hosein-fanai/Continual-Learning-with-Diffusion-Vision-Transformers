@@ -393,9 +393,6 @@ Public constructors, `get_config()`, and YAML configurations use
 `droppath_rate`, `clf_droppath_rate`, and `classifier_dropout_rate`. Use these
 names in nested `encoder_kwargs` and `decoder_kwargs` where applicable.
 
-Optuna study schemas use the new names starting with version 14 and profile
-version 13; use a new study with the updated schema.
-
 ## Encoder-decoder denoiser API
 
 `DiTEncoderDecoder` is a complete `DiffusionTransformer` encoder with an

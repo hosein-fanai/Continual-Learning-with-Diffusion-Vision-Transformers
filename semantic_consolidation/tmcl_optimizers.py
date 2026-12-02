@@ -13,12 +13,14 @@ https://github.com/keras-team/keras/blob/v3.11.2/keras/src/optimizers/adamw.py
 https://github.com/pytorch/pytorch/blob/v2.6.0/torch/optim/sgd.py
 https://github.com/keras-team/keras/blob/v3.11.2/keras/src/optimizers/sgd.py
 
-The supported TMCL route uses float32 parameters and one optimizer for each
-group with the same update frequency. Keras owns a group iteration counter;
-it does not reproduce PyTorch's separate parameter clocks when parameters are
-intermittently omitted. IndexedSlices are interpreted as their summed dense
-gradient, including repeated indices, rather than claiming sparse PyTorch
-AdamW support. No PyTorch dependency or global optimizer replacement is added.
+The supported TMCL route uses float32 parameters. Registered per-parameter
+counters advance only when a gradient is supplied, including zero gradients;
+the native group iteration counter remains responsible for learning-rate
+schedules and update budgets. Counters are checkpointed with the moments and
+cannot be inferred from legacy state when parameters were intermittently
+omitted. IndexedSlices are interpreted as their summed dense gradient,
+including repeated indices, rather than claiming sparse PyTorch AdamW support.
+No PyTorch dependency or global optimizer replacement is added.
 """
 
 from __future__ import annotations
@@ -92,7 +94,8 @@ def tmcl_weight_decay_exclusions(variables: list[tf.Variable],
 class TMCLAdamW(tf.keras.optimizers.AdamW):
     """Apply AdamW with epsilon outside the bias-corrected second-moment root.
 
-    For moment estimates ``m`` and ``v`` after update ``t``, the adaptive update is
+    For moment estimates ``m`` and ``v`` after that parameter's update ``t``,
+    the adaptive update is
     ``lr * m / (1 - beta_1**t) / (sqrt(v / (1 - beta_2**t)) + epsilon)``.
     AMSGrad substitutes the running maximum of uncorrected second moments before
     this correction. Native Keras applies decoupled weight decay separately.
@@ -118,12 +121,46 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
         )
 
     def build(self, var_list: list[tf.Variable]) -> None:
-        """Create native optimizer slots only for the supported float32 route."""
+        """Create native moments and one checkpointed integer clock per parameter."""
 
+        # Repeated builds must preserve both native slots and parameter update counts.
+        if self.built:
+            return
         # Mixed parameter precision changes the supported reference calculation.
         if any(tf.as_dtype(variable.dtype) != tf.float32 for variable in var_list):
             raise ValueError("TMCLAdamW supports float32 parameters only.")
         super().build(var_list)
+        self._parameter_steps = [self.add_variable(
+            shape=(), initializer="zeros", dtype="int64", name=f"parameter_step_{index}"
+        ) for index in range(len(var_list))]
+
+    def rebind_after_growth(self, variables: list[tf.Variable], sources: dict[int, tf.Variable], 
+                            modules: list[tf.keras.layers.Layer]) -> TMCLAdamW:
+        """Restore Adam state to rebuilt native parameters and unchanged projection heads."""
+
+        replacement = type(self).from_config(self.get_config())
+        replacement.exclude_from_weight_decay(var_list=tmcl_weight_decay_exclusions(variables, modules))
+        replacement.build(variables)
+        replacement.iterations.assign(self.iterations)
+        old_indices = [self._get_variable_index(sources.get(id(variable), variable)) for variable in variables]
+        # Every previously trained parameter has exactly one successor, including unchanged heads.
+        if sorted(old_indices) != list(range(len(self._parameter_steps))):
+            raise ValueError("Class growth must preserve each TMCL optimizer parameter exactly once.")
+        slots = ["_momentums", "_velocities"]
+        # AMSGrad stores one additional maximum per parameter.
+        if self.amsgrad:
+            slots.append("_velocity_hats")
+        for index, old_index in enumerate(old_indices):
+            replacement._parameter_steps[index].assign(self._parameter_steps[old_index])
+            for name in slots:
+                old = getattr(self, name)[old_index]
+                new = getattr(replacement, name)[index]
+                padding = [[0, after - before] for before, after in zip(old.shape, new.shape, strict=True)]
+                # Only leading-slice expansion is part of native class growth.
+                if any(size < 0 for _, size in padding):
+                    raise ValueError("Class growth cannot shrink TMCL optimizer parameters.")
+                new.assign(old if old.shape == new.shape else tf.pad(old, padding))
+        return replacement
 
     def update_step(self, gradient: tf.Tensor | tf.IndexedSlices, variable: tf.Variable, 
                     learning_rate: tf.Tensor) -> None:
@@ -133,12 +170,18 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
         the parameter dtype, matching the reference's Python-scalar powers.
         Parameter and moment arithmetic remains float32. Sparse indices are
         summed before squaring, so duplicated embedding indices have their
-        mathematically correct dense-gradient second moment.
+        mathematically correct dense-gradient second moment. Native Keras filters
+        missing gradients before decay and this method; supplied zero gradients
+        still advance their parameter clock and update moments. Group iterations
+        remain untouched here so learning-rate schedules retain their own clock.
         """
 
         gradient = tf.cast(tf.convert_to_tensor(gradient), variable.dtype)
         rate = tf.cast(learning_rate, variable.dtype)
         index = self._get_variable_index(variable)
+        counter = self._parameter_steps[index]
+        self.assign_add(counter, 1)
+        step = tf.cast(counter, tf.float64)
         momentum = self._momentums[index]
         velocity = self._velocities[index]
         self.assign_add(momentum, (gradient - momentum) * tf.cast(1. - self.beta_1, variable.dtype))
@@ -151,7 +194,6 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
             maximum = self._velocity_hats[index]
             self.assign(maximum, tf.maximum(maximum, velocity))
             velocity = maximum
-        step = tf.cast(self.iterations + 1, tf.float64)
         beta_1 = tf.convert_to_tensor(self.beta_1, dtype=tf.float64)
         beta_2 = tf.convert_to_tensor(self.beta_2, dtype=tf.float64)
         correction_1 = tf.cast(1. - tf.pow(beta_1, step), variable.dtype)

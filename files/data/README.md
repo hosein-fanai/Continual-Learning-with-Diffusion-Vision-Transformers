@@ -31,8 +31,7 @@ train_features, val_features, test_features = load_samples(
 `allow_pickle=True` emits a warning and must never be used for an untrusted
 file. `save_samples` writes the heterogeneous numeric splits as a non-pickled
 NPZ container while retaining the public `.npy` filename convention. The
-dataset loaders do not expose the legacy opt-in, so feature-mode and HPO paths
-can consume these legacy artifacts only after migration. They infer the
+dataset loaders can read these legacy feature artifacts after migration. They infer the
 class count by looking for `mnist_`, `fmnist_`, `cifar10_`, or `cifar100_` in
 the feature path, so preserve the matching marker when adding compatible
 files. These artifacts are large inputs, not generated test fixtures.

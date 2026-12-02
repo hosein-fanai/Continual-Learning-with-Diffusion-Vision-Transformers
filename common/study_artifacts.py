@@ -18,7 +18,7 @@ from typing import Any
 
 
 SOURCE_PACKAGES = ("common", "autoencoder", "diffusion", "semantic_consolidation")
-OPTIONAL_SOURCE_PACKAGES = ("allocation_study", "gist_memory")
+OPTIONAL_SOURCE_PACKAGES = ("allocation_study", "gist_memory", "common/hpo")
 SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -52,13 +52,16 @@ def source_files(root: str | Path = SOURCE_ROOT, additional_packages: tuple[str,
         raise ValueError("Unknown optional source package.")
     files = {}
     excluded = {"tests", "__pycache__", "prepared", "results", ".tmp", ".audit"}
+    optional_roots = {root / name for name in OPTIONAL_SOURCE_PACKAGES}
     for package in (*SOURCE_PACKAGES, *dict.fromkeys(additional_packages)):
         directory = root / package
         # Missing source cannot be silently excluded from a frozen identity.
         if not directory.is_dir():
             raise ValueError(f"Missing required source package: {package}.")
         for parent, directories, names in os.walk(directory):
+            # Optional packages nested under a shared package have their own explicit traversal.
             directories[:] = sorted(name for name in directories if name not in excluded
+                                    and Path(parent) / name not in optional_roots
                                     and not (Path(parent) == root / "semantic_consolidation" and name == "old"))
             for name in sorted(names):
                 path = Path(parent) / name

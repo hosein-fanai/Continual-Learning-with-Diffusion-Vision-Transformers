@@ -27,12 +27,42 @@ import re
 
 from pathlib import Path
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from numbers import Integral, Real
 
 
 _MISSING = object()
 """Sentinel separating unsupported values from valid falsey scalars."""
+
+
+class TaskAccuracyPruned(RuntimeError):
+    """A completed continual task fell below its required mean validation accuracy."""
+
+    def __init__(self, task_accuracies: list[float], accuracy: float, threshold: float) -> None:
+        """Keep the individual validation scores and the exact pruning decision."""
+
+        self.task_accuracies = task_accuracies
+        self.task_count = len(task_accuracies)
+        self.accuracy = accuracy
+        self.threshold = threshold
+        super().__init__(f"Task {self.task_count} mean validation accuracy {accuracy} is below {threshold}.")
+
+
+def check_task_average_accuracy(task_accuracies: Sequence[float], threshold: float, 
+                                on_task_accuracy: Callable[[int, float], None] | None = None) -> None:
+    """Report the validated task count and unrounded mean before applying the inclusive minimum."""
+
+    scores = np.asarray(task_accuracies, dtype="float64")
+    # Every learned task needs a measured validation fraction before a pruning decision.
+    if scores.ndim != 1 or not scores.size or not np.all((0. <= scores) & (scores <= 1.)):
+        raise ValueError("Task accuracy pruning requires a finite validation accuracy for every learned task.")
+    accuracy = float(np.mean(scores))
+    # Persist the selected validation readout before a below-threshold trial exits.
+    if on_task_accuracy is not None:
+        on_task_accuracy(len(scores), accuracy)
+    # Reaching the exact threshold qualifies the trial to continue.
+    if accuracy < threshold:
+        raise TaskAccuracyPruned(scores.tolist(), accuracy, threshold)
 
 _HISTORY_SOURCES = (
     ("classifier", "histories"), 

@@ -40,6 +40,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from common.utils import plot_images, plot_history, create_gif
 from common.callbacks.lr_logger import LrLogger
 from common.callbacks.plateau_lr import PlateauLearningRate, ValidationEnsembleAccuracy
+from common.training_errors import TrainingDiverged, TrialPerformancePruned
 from common.config import (
     Config, 
     normalize_training_task, 
@@ -794,10 +795,6 @@ def _fit_with_callback_cleanup(
             failures are exception notes; other fitting exceptions propagate normally.
     """
 
-    from common.hpo.callbacks.hpo_guard import TrainingDiverged
-    from common.hpo.hpo_pruning import TrialPerformancePruned
-
-
     phase_groups = [(key, fit_kwargs[key]) for key in ("gen_kwargs", "clf_kwargs")
                     if isinstance(fit_kwargs.get(key), Mapping)]
     recorders = []
@@ -877,6 +874,7 @@ def train_model(
     save_config_: bool = True, 
     extra_callbacks: Sequence[tf.keras.callbacks.Callback] | None = None, 
     _run_state: dict[str, object] | None = None, 
+    on_task_accuracy: Callable[[int, float], None] | None = None, 
     **kwargs: object
 ) -> dict[str, list[float]]:
     """Train a supplied model or continual bundle and persist the requested artifacts.
@@ -929,6 +927,7 @@ def train_model(
         _run_state (dict[str, object] | None): Internal mutable output holder.
             Default None. When supplied, receives the concrete ``results_path``
             so direct ``main`` calls can report into the same run directory.
+        on_task_accuracy: Optional observer of the selected continual validation mean before task pruning.
         **kwargs (object): Direct-mode settings described by
             ``_resolve_training_options``, including epochs/batching, runtime seed,
             callbacks/logging, artifact switches, ``fit_method``/``fit_kwargs``, and
@@ -1107,7 +1106,7 @@ def train_model(
         raise ValueError("ensemble_monitor requires a diffusion classifier and validation data.")
     # V2 phase metrics differ even when early stopping is the only enabled control.
     phase_callbacks_enabled = (
-        isinstance(fit_owner, DiffusionClassifierV2) and not is_continual
+        isinstance(fit_owner, DiffusionClassifierV2) and fit_method != "fit_joint" and not is_continual
         and not progressive_fit and (controlled_fit or patience > 0)
     )
     primary_phase = (
@@ -1192,6 +1191,7 @@ def train_model(
         save_gifs=save_gifs, 
         results_path=results_path, 
         project_tag=project_tag, 
+        verbose=bool(training_verbose), 
         seed=seed
     )
     # Sample diffusion trajectories only for compatible wrappers.
@@ -1223,9 +1223,9 @@ def train_model(
     if config is not None:
         config.training.results_path = image_callback.results_path
 
-    # HPO divergence detection is separate from finite trial ranking.
+    # Each fit phase records its own nonfinite loss evidence.
     if hpo.get("prune_nonfinite_losses", False) and not is_continual:
-        from common.hpo.callbacks.hpo_guard import NonFiniteLossGuard
+        from common.callbacks.nonfinite_loss import NonFiniteLossGuard
 
 
         callbacks_list.append(NonFiniteLossGuard(
@@ -1433,9 +1433,30 @@ def train_model(
             model["classifier"].save(template_path)
 
         continual_kwargs = deepcopy(continual_kwargs)
+        # The worker owns this live observer separately from the serializable training configuration.
+        if on_task_accuracy is not None:
+            continual_kwargs["on_task_accuracy"] = on_task_accuracy
         # The task loop runs optional TMCL phases before evaluation and checkpointing.
         if config is not None and config.semantic_consolidation.enabled:
             continual_kwargs["semantic_consolidation"] = asdict(config.semantic_consolidation)
+        # The successor's bank request must match the ordinary training settings resolved here.
+        if config is not None and config.hpo.get("search_profile") == "mnist_two_task_prefix":
+            from common.hpo.mnist_joint_prefix import prefix_request, saved_prefix_request
+
+
+            request = config.hpo["joint_prefix"]
+            # A previously sealed campaign must authenticate the same capture under its original source identity.
+            if "captured_campaign" in request:
+                checked = saved_prefix_request(config, request["captured_campaign"], config.hpo["backbone"])
+            else:  # New captures and same-source loads derive their identity from the current worker.
+                checked = prefix_request(config, request["path"], request["mode"], request.get("legacy_directory"))
+            # A mismatched request would resume from another ordinary fit.
+            if request != checked:
+                raise ValueError("The task-one prefix request differs from the resolved ordinary configuration.")
+            continual_kwargs["joint_prefix"] = checked
+        # Place each semantic fit beneath the same run as its ordinary training events.
+        if use_tensorboard and (continual_kwargs.get("semantic_consolidation") or {}).get("enabled"):
+            continual_kwargs["semantic_tensorboard_path"] = os.path.join(tensorboard_path, "semantic")
         # main resolves serialized artifacts before constructing the student bundle.
         continual_kwargs.pop("specialist_teacher_descriptors", None)
         # Explicit HPO cohorts remain paired when confirmation model seeds differ.
@@ -2015,6 +2036,9 @@ def _report_generation_modes(
     stream = getattr(model, "_random_streams", {}).get("sampling")
     has_null = bool(add_null_label and network.use_cfg)
     for mode in resolved:
+        # Identify which requested comparison owns the upcoming reverse steps.
+        if verbose:
+            print(f"Generating final images for mode {mode['name']} on {selected_network}", flush=True)
         mode_seed = derive_seed(seed, "final_report", "generation_mode", mode["name"])
         sampling_kwargs = {
             "network_name": selected_network, 
@@ -2126,7 +2150,7 @@ def _report_final_visuals(
             Defaults to ``None``.
         final_generation_add_null_label (bool): Include the CFG-null row in named
             modes alongside all real classes. Defaults to True.
-        verbose (bool): Named-mode sampling and GIF-writing progress.
+        verbose (bool): Print generation progress for final samples and saved GIFs.
             Defaults to ``False``.
 
     Returns:
@@ -2161,6 +2185,9 @@ def _report_final_visuals(
 
         final_seed = derive_seed(seed, "final_report", "vae_generation")
         class_num, image_shape, _ = get_dataset_spec(dataset_name)
+        # VAE images are generated in a single decoder pass.
+        if verbose:
+            print("Generating final VAE images", flush=True)
         # Generate one example for each known conditional class.
         if model.conditioned:
             classes = model.seen_classes or list(range(model.class_num or 0))
@@ -2223,6 +2250,9 @@ def _report_final_visuals(
         return
 
     final_seed = derive_seed(seed, "final_report", "diffusion_sampling")
+    # Identify the raw or EMA source of the final image batch.
+    if verbose:
+        print(f"Generating final images on {model.test_network_name}", flush=True)
 
     # Sample and save the full denoising trajectory when GIF output is enabled.
     if save_final_gifs:
@@ -2232,6 +2262,7 @@ def _report_final_visuals(
             steps=final_images_steps, 
             return_x_ts=True, 
             return_x0s=True, 
+            verbose=verbose, 
             seed=final_seed
         )
         create_gif(
@@ -2241,7 +2272,8 @@ def _report_final_visuals(
                 f"_scale-{final_images_cfg_scale:.1f}.gif"
             ), 
             [model.preprocess(frame, "min-max") for frame in frames1], 
-            [model.preprocess(frame, "min-max") for frame in frames2]
+            [model.preprocess(frame, "min-max") for frame in frames2], 
+            verbose=verbose
         )
     # Sample only final images when a trajectory is unnecessary.
     else:
@@ -2249,6 +2281,7 @@ def _report_final_visuals(
             network_name=model.test_network_name, 
             scale=final_images_cfg_scale, 
             steps=final_images_steps, 
+            verbose=verbose, 
             seed=final_seed
         )
 
@@ -2313,7 +2346,7 @@ def _report_history_epochs(
     if fit_method == "fit_teacher":
         fit_method = options.get("fit_method", "fit")
     single_v2_phase = isinstance(model, DiffusionClassifierV2) and fit_method in (
-        "fit_generator", "fit_discriminator"
+        "fit_generator", "fit_discriminator", "fit_joint"
     )
     # Merged, staged, custom and continual histories do not establish one Keras epoch axis.
     if (isinstance(model, dict) or (isinstance(model, DiffusionClassifierV2) and not single_v2_phase)
@@ -2448,15 +2481,14 @@ def report(
     final_images_cfg_scale = reporting_options["final_images_cfg_scale"]
     save_final_gifs = reporting_options["save_final_gifs"]
     seed = reporting_options["seed"]
-    generation_options = {}
+    generation_options = {"verbose": bool(verbose)}
     # Forward named-generation settings only when those modes are active.
     if reporting_options["final_generation_modes"]:
-        generation_options = {
+        generation_options.update({
             "final_generation_modes": reporting_options["final_generation_modes"], 
             "final_generation_network_name": reporting_options["final_generation_network_name"], 
-            "final_generation_add_null_label": reporting_options["final_generation_add_null_label"], 
-            "verbose": bool(verbose)
-        }
+            "final_generation_add_null_label": reporting_options["final_generation_add_null_label"]
+        })
     is_continual = isinstance(model, dict)
 
     # Continual visual reports use the replay generator; ordinary reports use the supplied
@@ -2673,10 +2705,14 @@ def report(
     eval_results = {}
     # Evaluate each requested dataset using each available network copy.
     for dataset_title, dataset_key, dataset in evaluation_datasets:
-        print(f"{dataset_title} evaluation:")
+        # Quiet reports still compute the complete evaluation.
+        if verbose:
+            print(f"{dataset_title} evaluation:")
         # Keep network labels and result-key suffixes aligned.
         for network_title, network_name, result_suffix in network_evaluations:
-            print(f"{network_title} Network:")
+            # Display the selected branch alongside its Keras evaluation progress.
+            if verbose:
+                print(f"{network_title} Network:")
             # Pair raw/EMA corruption draws and separate them from training and
             # other data splits without advancing checkpointed random streams.
             evaluation_seed = derive_seed(seed, "final_report", "evaluation", dataset_key)
@@ -2722,6 +2758,7 @@ def main(
     teacher_network: tf.keras.Model | None = None, 
     classifier_teacher_network: tf.keras.Model | None = None, 
     noise_teacher_network: tf.keras.Model | None = None, 
+    on_task_accuracy: Callable[[int, float], None] | None = None, 
     **kwargs: object
 ) -> dict[str, object]:
     """Run the complete Config/direct-mode training pipeline and return its artifacts.
@@ -2749,6 +2786,7 @@ def main(
             specialist. Live specialists are excluded from configuration YAML.
             Defaults to ``None``.
             None supplies no noise specialist.
+        on_task_accuracy: Optional runtime observer of each continual task's validated pruning metric.
         **kwargs (object): Direct dataset/model/training/reporting settings. Task
             defaults to ``"legacy"``; continual calls use ``task="continual"``
             and ``continually_learn_kwargs``. Direct runtime defaults include
@@ -2799,20 +2837,18 @@ def main(
 
     # Announce typed configuration and obtain its seed.
     if config is not None:
-        print(
-            "Initiating training process with "
-            f"the following settings:\n{config}"
-        )
+        # Console verbosity covers the initial configuration as well as training.
+        if config.training.verbose:
+            print(f"Initiating training process with the following settings:\n{config}")
 
         seed = effective_seed(config)
         dtype_policy = config.training.dtype_policy
         deterministic_ops = config.training.deterministic_ops
     # Announce direct settings and obtain their seed.
     else:
-        print(
-            "Initiating training process with "
-            f"the following settings:\n{kwargs}"
-        )
+        # Direct experiments use the same console switch as their configured counterparts.
+        if kwargs.get("verbose", 1):
+            print(f"Initiating training process with the following settings:\n{kwargs}")
 
         seed = effective_seed(
             task=kwargs.get("task"), 
@@ -2878,6 +2914,7 @@ def main(
         trainset, 
         valset=valset, 
         _run_state=run_state, 
+        on_task_accuracy=on_task_accuracy, 
         **kwargs
     )
 

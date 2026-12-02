@@ -1517,6 +1517,11 @@ class DiffusionClassifierConfig(DiffusionModelConfig):
             Defaults to ``0.0``.
         clf_loss_coef (float): Scalar multiplier for classifier cross-entropy. Defaults to
             ``0.0086``.
+        barlow_loss_coef (float): Training-only direct-feature multiview Barlow
+            coefficient for native RGB DiT classifiers. The fixed recipe uses
+            four clean null-conditioned views, scale 0.1 and redundancy weight
+            0.005. V1 includes it in the joint update; V2 includes it only in its
+            discriminator update. Zero performs no extra forward pass. Defaults to 0.
         clf_old_class_loss_weight (float): Nonnegative relative primary-training CE
             weight for the previous snapshot's annotated student output classes.
             Existing masks multiply these weights and normalize by their sum.
@@ -1543,6 +1548,7 @@ class DiffusionClassifierConfig(DiffusionModelConfig):
     use_ensemble_loss_instead: bool = False
     clf_train_type: str = "cond"
     clf_loss_coef: float = 8.6e-3
+    barlow_loss_coef: float = field(default=0., kw_only=True)
     clf_old_class_loss_weight: float = field(default=1., kw_only=True)
     clf_distil_loss_coef: float = 0.0
     clf_acc_coef: float = 0.5
@@ -2069,6 +2075,12 @@ class ContinuallyLearnConfig(KwargsMixin):
             introduced per task. Flattening the groups must equal ``class_order`` when both
             are supplied. ``None`` preserves automatic grouping by ``task_size``. Defaults
             to ``None``.
+        max_tasks (int | None): Execute the first N tasks of the resolved schedule.
+            The full schedule defines the data split and model vocabulary.
+            Defaults to ``None``, which executes every task.
+        min_task_average_accuracy (float | None): Minimum validation accuracy
+            as a fraction, averaged equally across learned tasks at each boundary.
+            Prune when the mean falls below this value. None disables pruning.
         task_size (int): Positive number of classes per automatically built task. The
             default ``1`` starts with one class and adds one class at every task. Defaults
             to ``1``.
@@ -2088,6 +2100,9 @@ class ContinuallyLearnConfig(KwargsMixin):
             with the classifier template. Optimizer slots and its iteration counter are
             intentionally not reused by :func:`common.model.get_model`. Defaults to
             ``True``.
+        reinstantiate_optimizer (bool): Reset the ordinary diffusion student's optimizer
+            before each task fit, preserving its configured schedule and clipping.
+            Independent TMCL optimizer state is unaffected. Defaults to ``False``.
         use_buffer (bool): Use fixed-size sample replay instead of a generative replay
             model. Defaults to ``False``.
         buffer_kwargs (dict[str, object] | None): ReplayBuffer settings maxlen, sample_num,
@@ -2221,6 +2236,8 @@ class ContinuallyLearnConfig(KwargsMixin):
     class_num: int | None = None
     class_order: list[int] | None = None
     task_groups: list[list[int]] | None = None
+    max_tasks: int | None = field(default=None, kw_only=True)
+    min_task_average_accuracy: float | None = field(default=None, kw_only=True)
     task_size: int = 1
     class_order_mode: str = "fixed"
     task_order_mode: str = "fixed"
@@ -2228,6 +2245,7 @@ class ContinuallyLearnConfig(KwargsMixin):
     remove_prev_classes: bool = True
     keep_same_model: bool = True
     use_loaded_opt: bool = True
+    reinstantiate_optimizer: bool = False
     use_buffer: bool = False
     buffer_kwargs: dict[str, object] | None = field(
         default_factory=_default_buffer_kwargs
@@ -2356,9 +2374,10 @@ class TrainingConfig:
         deterministic_ops (bool): Request deterministic TensorFlow kernels when supported.
             Continual runs still derive every random source from ``continually_learn.seed``.
             Defaults to ``False``.
-        verbose (int): Keras, replay-generation and variation-metric, boundary-diagnostic,
-            and project reporting verbosity.
-            Defaults to ``1``.
+        verbose (bool | int): Controls training, generation and evaluation progress.
+            In semantic consolidation, True or 1 enables native Keras batch progress,
+            False or 0 silences console progress, and 2 retains Keras epoch summaries.
+            TensorBoard logging is independent. Defaults to ``1``.
         patience (int): Early-stopping patience; ``0`` disables it. Defaults to ``0``.
         monitor (str | None): Ordinary early-stopping metric. None selects val_loss when an
             explicit validation dataset exists and loss otherwise; progressive pacing uses
@@ -2414,7 +2433,7 @@ class TrainingConfig:
     seed: int | None = None
     dtype_policy: str = "float32"
     deterministic_ops: bool = False
-    verbose: int = 1
+    verbose: bool | int = 1
     patience: int = 0
     monitor: str | None = None
     monitor_mode: str = "auto"
@@ -2529,8 +2548,8 @@ class Config:
             settings. Defaults to a fresh ``ContinuallyLearnConfig()`` for each instance.
         reporting (ReportingConfig): Post-training reporting settings. Defaults to a fresh
             ``ReportingConfig()`` for each instance.
-        semantic_consolidation (TMCLExperimentConfig): Optional TMCL phases. Disabled
-            by default; the method selector defaults to post-task hybrid training.
+        semantic_consolidation (TMCLExperimentConfig): Optional TMCL phases, disabled
+            by default. Choose ``hybrid`` (the default), ``hybrid_v2`` or ``standalone``.
         hpo (dict): Resolved study/trial metadata, sampled values, and selected accuracy
             feedback signal. Defaults to a fresh ``{}`` for each instance.
     """

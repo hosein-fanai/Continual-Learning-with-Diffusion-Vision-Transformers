@@ -35,6 +35,31 @@ def _model_options(config: object) -> tuple[dict, dict]:
     return raw, wrapper
 
 
+def _native_images(images: np.ndarray, network: object) -> np.ndarray:
+    """Add MNIST's omitted channel axis and check the constructed network geometry."""
+
+    from semantic_consolidation.augmentation import native_image_shape
+
+
+    images = np.asarray(images)
+    shape = native_image_shape(network)
+    # The MNIST loader intentionally returns NHW; this is the only implicit shape conversion.
+    if shape == (28, 28, 1) and images.ndim == 3:
+        images = images[..., None]
+    # Do not reshape mismatched datasets or silently pad/resize native image coordinates.
+    if images.ndim != 4 or images.shape[1:] != shape:
+        raise ValueError("Semantic images must match the native network geometry.")
+    return images
+
+
+def _validate_semantic_network(network_name: str, use_ema: bool) -> None:
+    """Require EMA tracking when semantic training selects the EMA weights."""
+
+    # An untracked EMA has no parameters for semantic training.
+    if network_name == "ema" and not use_ema:
+        raise ValueError("Semantic network_name=ema requires use_ema=true.")
+
+
 def validate_experiment_config(config: object) -> None:
     """Fail before execution when an enabled TMCL route has incompatible geometry.
 
@@ -48,6 +73,7 @@ def validate_experiment_config(config: object) -> None:
     if not options.enabled:
         return
     from common.config import resolve_continual_schedule
+    from common.dataloader import get_dataset_spec
     from common.runtime import effective_seed
 
 
@@ -62,18 +88,16 @@ def validate_experiment_config(config: object) -> None:
     # Both modes require the same current-only class-incremental session contract.
     if str(config.training.task).lower() != "continual":
         raise ValueError("Enabled semantic consolidation requires training.task=continual.")
-    # Images must reach the wrapper once in raw RGB coordinates.
-    if config.dataset.name not in ("cifar10", "cifar100") or config.dataset.return_features \
+    # Images must reach the wrapper once in their supported native dataset coordinates.
+    if config.dataset.name not in ("mnist", "cifar10", "cifar100") or config.dataset.return_features \
     or config.dataset.pad != 0 or config.dataset.preprocess not in (None, "", "none") \
     or config.dataset.onehot_labels:
-        raise ValueError("TMCL experiments require sparse raw unpadded CIFAR RGB images.")
+        raise ValueError("TMCL experiments require sparse raw unpadded MNIST or CIFAR images.")
+    available, image_shape, _ = get_dataset_spec(config.dataset.name)
     # Native feature and optimizer semantics were qualified in float32 with null CFG.
     if config.training.dtype_policy != "float32" or not raw.get("use_cfg", True) \
-    or raw.get("image_size", 32) != 32 or raw.get("channels", 3) != 3:
-        raise ValueError("TMCL requires float32 and native CFG null conditioning.")
-    # Updating only raw representations must not leave an independently evaluated EMA stale.
-    if wrapper.get("use_ema", True) or wrapper.get("test_network_name", "ema") != "raw":
-        raise ValueError("TMCL requires use_ema=false and test_network_name=raw.")
+    or raw.get("image_size", image_shape[0]) != image_shape[0] or raw.get("channels", image_shape[-1]) != image_shape[-1]:
+        raise ValueError("TMCL requires float32, native dataset geometry and CFG null conditioning.")
     # Augmentation converts model coordinates back to pixels and cannot infer a missing transform.
     if wrapper.get("preprocess_type", "standardize") not in ("standardize", "min-max"):
         raise ValueError("TMCL requires wrapper preprocess_type=standardize or min-max.")
@@ -90,7 +114,7 @@ def validate_experiment_config(config: object) -> None:
     )):
         raise ValueError("TMCL supports completed task checkpoints, not within-task fit-progress recovery.")
     # Hybrid is meaningful only when the ordinary learner trains the same attached DiT.
-    if options.method == "hybrid" and not config.continually_learn.use_generative_model_classifier:
+    if options.method in ("hybrid", "hybrid_v2") and not config.continually_learn.use_generative_model_classifier:
         raise ValueError("Hybrid TMCL requires continually_learn.use_generative_model_classifier=true.")
     continual = config.continually_learn
     # Standalone evaluation explicitly separates validation selection from final test scoring.
@@ -98,10 +122,20 @@ def validate_experiment_config(config: object) -> None:
             or config.dataset.validation_source != "split" or not config.training.use_valset
             or config.dataset.validation_ratio <= 0):
         raise ValueError("Standalone TMCL requires split validation, use_valset=true and experiment_phase=development or final.")
-    settings = options.resolved_settings(effective_seed(config))
+    settings = options.resolved_settings(
+        effective_seed(config), test_network_name=wrapper.get("test_network_name", "ema"), use_ema=wrapper.get("use_ema", True)
+    )
+    _validate_semantic_network(settings.network_name, wrapper.get("use_ema", True))
+    # Standalone does not learn a generator from its representation-only phases.
+    if options.method == "standalone" and settings.consolidation_use_generated_replay \
+    and not options.pretrained_generator_config:
+        raise ValueError("Standalone generated consolidation requires pretrained_generator_config.")
+    # Only hybrid has the ordinary joint-fit boundary selected by this switch.
+    if options.method == "standalone" and options.replay_generation_timing != "after_joint_training":
+        raise ValueError("replay_generation_timing selects hybrid boundaries; standalone samples its pretrained generator before consolidation.")
     _, groups = resolve_continual_schedule(
         continual.class_num, continual.class_order, continual.task_groups, 
-        available_class_num=10 if config.dataset.name == "cifar10" else 100, 
+        available_class_num=available, 
         task_size=continual.task_size, class_order_mode=continual.class_order_mode, 
         task_order_mode=continual.task_order_mode, seed=effective_seed(config)
     )
@@ -139,55 +173,101 @@ def _labelled_rows(labels: np.ndarray, classes: list[int], fraction: float, seed
 
 
 class HybridTMCL:
-    """Own persistent TMCL state alongside the ordinary fixed-vocabulary wrapper.
+    """Own persistent TMCL state alongside the ordinary classifier wrapper.
 
     Ordinary optimizer objects and their moments are not touched. All semantic
     tensors join the learner's atomic task checkpoint; this helper publishes no
-    second checkpoint. The ordinary wrapper owns the shared raw network once.
+    second checkpoint. The ordinary wrapper owns its raw and optional EMA networks.
     """
 
     def __init__(self, wrapper: object, task_groups: list[list[int]], 
                  config: TMCLExperimentConfig | Mapping[str, object], 
                  dataset_seed: int | None = None, seed: int = 0) -> None:
-        """Bind fixed internal class IDs and independently owned phase optimizers."""
+        """Bind the schedule and independently owned semantic optimizers."""
 
         from semantic_consolidation.tmcl import TMCLTrainer
 
 
         self.options = _options(config)
         # Direct helper construction must select the same explicit hybrid method as the CLI.
-        if not self.options.enabled or self.options.method != "hybrid":
-            raise ValueError("HybridTMCL requires enabled semantic consolidation with method=hybrid.")
-        # Semantic updates own raw float32 weights; an untouched EMA would be a different result.
-        if wrapper.use_ema or wrapper.test_network_name != "raw" or wrapper.network.dtype_policy.name != "float32":
-            raise ValueError("HybridTMCL requires float32, use_ema=false and test_network_name=raw.")
+        if not self.options.enabled or self.options.method not in ("hybrid", "hybrid_v2"):
+            raise ValueError("HybridTMCL requires enabled semantic consolidation with method=hybrid or hybrid_v2.")
+        settings = self.options.resolved_settings(seed, test_network_name=wrapper.test_network_name, use_ema=wrapper.use_ema)
+        _validate_semantic_network(settings.network_name, wrapper.use_ema)
+        # Native semantic optimizers and modulation are implemented in float32.
+        if wrapper.get_network(settings.network_name).dtype_policy.name != "float32":
+            raise ValueError("HybridTMCL requires float32.")
         # Direct callers must provide the same reversible pixel transform as YAML experiments.
         if wrapper.preprocess_type not in ("standardize", "min-max"):
             raise ValueError("HybridTMCL requires preprocess_type=standardize or min-max.")
         self.dataset_seed = self.options.dataset_seed if self.options.dataset_seed is not None else (
             dataset_seed if dataset_seed is not None else seed
         )
-        self.trainer = TMCLTrainer(wrapper, task_groups, self.options.resolved_settings(seed))
-        self.network = wrapper.network
-        # Class expansion would replace native variables underneath the modulation hooks.
-        if self.network.dynamic_num_classes or self.network.num_classes != sum(map(len, task_groups)):
-            raise ValueError("Hybrid TMCL requires one fixed network sized to the complete task vocabulary.")
+        self.trainer = TMCLTrainer(wrapper, task_groups, settings)
+        # A fixed head must cover the whole schedule, while a growing head discovers columns at each task.
+        if not self.network.dynamic_num_classes and self.network.num_classes != sum(map(len, task_groups)):
+            raise ValueError("A fixed hybrid network must be sized to the complete task vocabulary.")
         # Acquisition cannot use a future task as the negative cohort for a singleton task.
         if self.trainer.settings.mi_weight != 0 and self.trainer.settings.acquisition_epochs \
         and any(len(group) < 2 for group in task_groups):
             raise ValueError("Hybrid TMCL acquisition requires at least two classes per task.")
         self._pending_state: dict | None = None
+        self._pending_replay: dict | None = None
+
+    @property
+    def network(self) -> object:
+        """Return the native network currently bound to semantic training."""
+
+        return self.trainer.adapter.network
+
+    def _replay_payload(self, images: np.ndarray, labels: np.ndarray, generation: dict, 
+                        target_task_index: int) -> dict:
+        """Authenticate raw generated rows and their causal source for one later task."""
+
+        images = _native_images(images, self.network)
+        labels = np.asarray(labels)
+        old_classes = [label for group in self.trainer.task_classes[:target_task_index] for label in group]
+        # Replay cannot introduce future classes or reinterpret image/label alignment.
+        if (not 0 < target_task_index < len(self.trainer.task_classes)
+                or not len(images)
+                or not np.isfinite(images).all() or labels.shape != tuple([len(images)])
+                or not np.issubdtype(labels.dtype, np.integer) or not np.isin(labels, old_classes).all()):
+            raise ValueError("Hybrid semantic replay requires aligned finite old-class native images.")
+        timing = self.options.replay_generation_timing
+        source_task = target_task_index if timing == "after_joint_training" else target_task_index - 1
+        # The recorded generation event must precede its exact consuming consolidation.
+        if (not isinstance(generation, dict) or generation.get("timing") != timing
+                or generation.get("source_task_index") != source_task
+                or generation.get("target_task_index") != target_task_index
+                or not isinstance(generation.get("source_network_sha256"), str)):
+            raise ValueError("Hybrid replay generation source or timing differs from the consuming task.")
+        evidence = {**deepcopy(generation), "images": _array_identity(images), 
+                    "labels": _array_identity(labels), "class_ids": sorted(set(labels.tolist()))}
+        return {"images": images.copy(), "labels": labels.copy(), "generation": evidence}
+
+    def set_pending_replay(self, images: np.ndarray, labels: np.ndarray, generation: dict) -> None:
+        """Retain post-consolidation samples for the next task's semantic phase only."""
+
+        next_task = len(self.trainer.records)
+        # Only a completed nonfinal consolidation may publish the next task's pool.
+        if (self.options.replay_generation_timing != "after_consolidation"
+                or not self.trainer.settings.consolidation_use_generated_replay
+                or not self.trainer.settings.consolidation_epochs or self.trainer._in_progress
+                or self._pending_replay is not None or not 0 < next_task < len(self.trainer.task_classes)):
+            raise RuntimeError("Pending semantic replay requires a completed nonfinal consolidation.")
+        self._pending_replay = self._replay_payload(images, labels, generation, next_task)
+        self.trainer.records[-1]["generated_replay_for_next"] = deepcopy(self._pending_replay["generation"])
 
     def run_session(self, task_index: int, current_images: np.ndarray, current_labels: np.ndarray, 
-                    preprocessed: bool = False, verbose: int | str = 0) -> dict:
-        """Run one current-only semantic session after the ordinary task fit."""
+                    preprocessed: bool = False, generated_images: np.ndarray | None = None, 
+                    generated_labels: np.ndarray | None = None, generation: dict | None = None, 
+                    joint_images: np.ndarray | None = None, joint_labels: np.ndarray | None = None, 
+                    verbose: int | str = 0) -> dict:
+        """Run current-label acquisition and optionally replay-augmented consolidation."""
 
         # The post-task hook may neither skip nor repeat a semantic session.
         if task_index != len(self.trainer.records) or self._pending_state is not None:
             raise ValueError("Hybrid TMCL task index differs from its completed semantic sessions.")
-        # Even same-shaped rebuilt models cannot reuse optimizer variable identity.
-        if self.trainer.adapter.wrapper.network is not self.network:
-            raise ValueError("Hybrid TMCL cannot continue after native network replacement.")
         labels = np.asarray(current_labels)
         classes = self.trainer.task_classes[task_index]
         # Inputs are real new-class rows; replay/cumulative pools violate this phase's protocol.
@@ -196,12 +276,43 @@ class HybridTMCL:
             raise ValueError("Hybrid TMCL requires aligned integer labels containing exactly the current task classes.")
         rows = _labelled_rows(labels, classes, self.options.labelled_fraction, self.dataset_seed) \
             if self.trainer.settings.mi_weight != 0 and self.trainer.settings.acquisition_epochs else np.arange(len(labels))
+        current_images = _native_images(current_images, self.network)
         images = np.asarray(current_images if preprocessed else self.trainer.adapter.wrapper.preprocess(current_images), dtype="float32")
-        record = self.trainer.run_session(images, images[rows], labels[rows], verbose=verbose)
-        record["experiment_method"] = "post_task_joint_tmcl_hybrid"
+        replay = None
+        enabled = self.trainer.settings.consolidation_use_generated_replay and self.trainer.settings.consolidation_epochs
+        # Labels and source metadata cannot be accepted without their matching image cohort.
+        if generated_images is None and (generated_labels is not None or generation is not None):
+            raise ValueError("Semantic generated labels and provenance require generated images.")
+        # Fresh post-joint samples are consumed immediately; their labels identify provenance only.
+        if generated_images is not None:
+            # Fresh samples must belong to the configured immediate-consumption schedule.
+            if not enabled or self.options.replay_generation_timing != "after_joint_training":
+                raise ValueError("Fresh semantic replay requires enabled after_joint_training generation.")
+            replay = self._replay_payload(generated_images, generated_labels, generation, task_index)
+        # Delayed generation can feed only the following task, never the completed source phase.
+        elif enabled and task_index and self.options.replay_generation_timing == "after_consolidation":
+            # A missing pending cohort cannot silently turn an enabled replay phase into current-only training.
+            if self._pending_replay is None:
+                raise ValueError("Post-consolidation replay is missing its preceding task's saved pool.")
+            replay = self._pending_replay
+        generated = None if replay is None else np.asarray(
+            self.trainer.adapter.wrapper.preprocess(replay["images"]), dtype="float32"
+        )
+        joint_images = None if joint_images is None else _native_images(joint_images, self.network)
+        joint = None if joint_images is None else np.asarray(
+            joint_images if preprocessed else self.trainer.adapter.wrapper.preprocess(joint_images), dtype="float32"
+        )
+        record = self.trainer.run_session(
+            images, images[rows], labels[rows], generated_images=generated, 
+            joint_images=joint, joint_labels=joint_labels, verbose=verbose
+        )
+        self._pending_replay = None
+        record["experiment_method"] = ("hybrid_v2" if self.options.method == "hybrid_v2" else "post_task_joint_tmcl_hybrid")
         record["labelled_row_indices"] = rows.tolist()
         record["ordinary_optimizer_policy"] = "unchanged"
         record["representation_optimizer_policy"] = "persistent_across_tasks"
+        record["replay_generation_timing"] = self.options.replay_generation_timing
+        record["generated_replay_source"] = None if replay is None else deepcopy(replay["generation"])
         return record
 
     def checkpoint_state(self) -> dict:
@@ -211,16 +322,34 @@ class HybridTMCL:
         # A failed partial semantic session is not a completed ordinary-plus-TMCL task.
         if trainer._in_progress or self._pending_state is not None:
             raise RuntimeError("Cannot checkpoint an incomplete hybrid TMCL session.")
-        return {"version": 1, "identity": trainer.identity, "dataset_seed": self.dataset_seed, 
+        expects_replay = (self.options.replay_generation_timing == "after_consolidation"
+                          and trainer.settings.consolidation_use_generated_replay
+                          and trainer.settings.consolidation_epochs
+                          and 0 < len(trainer.records) < len(trainer.task_classes))
+        # A completed boundary must include the generated rows promised to its next consolidation.
+        if expects_replay != (self._pending_replay is not None):
+            raise RuntimeError("Hybrid checkpoint is missing or unexpectedly retains pending semantic replay.")
+        vocabulary = trainer.vocabulary_state()
+        # Only a growing head carries a different native topology at successive task boundaries.
+        if vocabulary is not None:
+            columns = [label for group in trainer.task_classes[:len(trainer.records)] for label in sorted(group)]
+            # A native network already expanded for the next task can no longer represent this boundary.
+            if vocabulary != columns or (trainer.previous is not None
+                    and trainer.previous["adapter"].network.num_classes != len(columns)):
+                raise RuntimeError("Hybrid checkpoint must capture the last completed native and SI vocabulary.")
+        return {"version": 2 if vocabulary is None else 3, 
+                **({"vocabulary": vocabulary} if vocabulary is not None else {}), 
+                "identity": trainer.identity, "dataset_seed": self.dataset_seed, 
                 "options": asdict(self.options), "records": deepcopy(trainer.records), 
                 "bank": trainer.adapter.bank.snapshot(), "feature_dim": trainer.feature_dim, 
-                "has_heads": trainer.heads is not None, "has_previous": trainer.previous is not None}
+                "has_heads": trainer.heads is not None, "has_previous": trainer.previous is not None, 
+                "pending_replay": deepcopy(self._pending_replay)}
 
     def checkpoint_trackables(self) -> dict[str, object]:
-        """Return semantic tensors; the ordinary wrapper already owns the raw network."""
+        """Return semantic tensors; the ordinary wrapper already owns both native branches."""
 
         return {"semantic_" + key: value for key, value in self.trainer._trackables().items()
-                if key != "network" and value is not None}
+                if key not in ("network", "other_network") and value is not None}
 
     def prepare_restore(self, state: dict) -> None:
         """Validate identity and allocate semantic tensors before common restoration."""
@@ -232,8 +361,9 @@ class HybridTMCL:
         # Restoring into live state would silently merge two experiment histories.
         if trainer.records or trainer._in_progress or self._pending_state is not None:
             raise RuntimeError("Restore hybrid TMCL into a fresh helper.")
+        growing = self.network.dynamic_num_classes
         # All method, label-cohort and native-source choices identify the same experiment.
-        if state.get("version") != 1 or state.get("identity") != trainer.identity \
+        if state.get("version") != (3 if growing else 2) or state.get("identity") != trainer.identity \
         or state.get("dataset_seed") != self.dataset_seed or state.get("options") != asdict(self.options):
             raise ValueError("Hybrid TMCL checkpoint identity differs from this experiment.")
         records = state.get("records")
@@ -242,6 +372,33 @@ class HybridTMCL:
         or any(record.get("session") != index + 1 or record.get("new_classes") != trainer.task_classes[index]
                for index, record in enumerate(records)):
             raise ValueError("Hybrid TMCL checkpoint has an invalid session history.")
+        # Reconstruct dynamic class columns from the scheduled native discovery order.
+        if growing:
+            columns = [label for group in trainer.task_classes[:len(records)] for label in sorted(group)]
+            # A permuted but equally wide head would assign predictions to different labels.
+            if state.get("vocabulary") != columns:
+                raise ValueError("Hybrid checkpoint vocabulary differs from its completed task columns.")
+            # Modulation memory must correspond to the same set of learned classes.
+            if state["bank"]["classes"] != (sorted(columns) if trainer.settings.mi_weight else []):
+                raise ValueError("Hybrid checkpoint modulation classes differ from its completed tasks.")
+            # A completed SI session must restore its frozen target with the completed head width.
+            if state.get("has_previous") is not bool(records and trainer.settings.si_weight != 0):
+                raise ValueError("Hybrid checkpoint SI target differs from its completed sessions.")
+        pending = state.get("pending_replay")
+        expects_replay = (self.options.replay_generation_timing == "after_consolidation"
+                          and trainer.settings.consolidation_use_generated_replay
+                          and trainer.settings.consolidation_epochs
+                          and 0 < len(records) < len(trainer.task_classes))
+        # Restored delayed replay has the same schedule, bytes and source event as its saved boundary.
+        if expects_replay != (pending is not None):
+            raise ValueError("Hybrid checkpoint pending replay differs from its declared timing.")
+        # A persisted pending cohort must authenticate its actual bytes before any variable mutation.
+        if pending is not None:
+            validated = self._replay_payload(pending["images"], pending["labels"], pending["generation"], len(records))
+            # Stored evidence cannot legitimize changed image or label arrays.
+            if validated["generation"] != pending["generation"]:
+                raise ValueError("Hybrid checkpoint pending replay bytes differ from their recorded identity.")
+        trainer.prepare_vocabulary(len(records))
         trainer._in_progress = True
         trainer.adapter.bank.restore(state["bank"])
         trainer.feature_dim = state["feature_dim"]
@@ -264,6 +421,7 @@ class HybridTMCL:
         if self._pending_state is None or fingerprint_state(state) != fingerprint_state(self._pending_state):
             raise ValueError("Hybrid TMCL restore completion does not match its prepared state.")
         self.trainer.records = deepcopy(state["records"])
+        self._pending_replay = deepcopy(state["pending_replay"])
         self.trainer._in_progress = False
         self._pending_state = None
 
@@ -289,11 +447,11 @@ def _runtime_identity(config: object, task_count: int) -> dict:
 
 
 def run_experiment(config: object) -> dict[str, object]:
-    """Run standalone current-only TMCL and frozen boundary readouts from one Config."""
+    """Run standalone TMCL, optional pretrained replay and frozen boundary readouts."""
 
     from common.config import Config, OptimizerConfig, resolve_continual_schedule, save_config
-    from common.dataloader import get_dataset_spec, load_cifar10, load_cifar100
-    from common.learner import _limit_samples
+    from common.dataloader import get_dataset_spec, load_cifar10, load_cifar100, load_mnist
+    from common.learner import _balanced_generation_labels, _limit_samples, _matched_current_class_count
     from common.model import get_model
     from common.recovery import find_latest_task_checkpoint, fingerprint_state
     from common.result_directory import reserve_result_directory
@@ -309,11 +467,12 @@ def run_experiment(config: object) -> dict[str, object]:
     # A direct caller must not reinterpret a disabled or hybrid run as standalone.
     if not options.enabled or options.method != "standalone":
         raise ValueError("run_experiment requires enabled standalone semantic consolidation.")
+    verbose = config.training.verbose
     seed = effective_seed(config)
     dataset_seed = options.dataset_seed if options.dataset_seed is not None else seed
     settings = options.resolved_settings(seed)
     continual = config.continually_learn
-    available, _, _ = get_dataset_spec(config.dataset.name)
+    available, image_shape, _ = get_dataset_spec(config.dataset.name)
     class_order, original_groups = resolve_continual_schedule(
         continual.class_num, continual.class_order, continual.task_groups, available_class_num=available, 
         task_size=continual.task_size, class_order_mode=continual.class_order_mode, 
@@ -325,9 +484,9 @@ def run_experiment(config: object) -> dict[str, object]:
     if settings.mi_weight != 0 and settings.acquisition_epochs and any(len(group) < 2 for group in groups):
         raise ValueError("TMCL acquisition requires at least two classes in each task group.")
     configure_runtime(dtype_policy="float32", deterministic_ops=config.training.deterministic_ops, seed=seed)
-    loader = load_cifar10 if config.dataset.name == "cifar10" else load_cifar100
+    loader = {"mnist": load_mnist, "cifar10": load_cifar10, "cifar100": load_cifar100}[config.dataset.name]
     arrays = loader(indices=None, validation_ratio=config.dataset.validation_ratio, preprocess=None, 
-                    return_features=False, onehot_labels=False, verbose=0, seed=dataset_seed)
+                    return_features=False, onehot_labels=False, verbose=verbose, seed=dataset_seed)
     final = continual.experiment_phase == "final"
     # Development must not fall through to official-test feedback.
     if continual.experiment_phase not in ("development", "final"):
@@ -338,6 +497,10 @@ def run_experiment(config: object) -> dict[str, object]:
     # Frozen evaluation requires an explicit nonempty selected endpoint.
     if eval_x is None or not len(eval_x):
         raise ValueError("Standalone TMCL requires a nonempty configured evaluation split.")
+    # MNIST storage omits the singleton channel; native DiT and readouts require NHWC.
+    if config.dataset.name == "mnist":
+        train_x = np.asarray(train_x)[..., None]
+        eval_x = np.asarray(eval_x)[..., None]
 
     def select(images: np.ndarray, labels: np.ndarray, cap: int | None, stream: str) -> tuple[np.ndarray, np.ndarray]:
         """Select scheduled classes, preserve sparse IDs and cap rows reproducibly."""
@@ -363,21 +526,51 @@ def run_experiment(config: object) -> dict[str, object]:
                 for index, group in enumerate(groups)}
     factory = Config(**deepcopy(asdict(config)))
     factory.semantic_consolidation.enabled = False
+    factory.model.show_network_summary = bool(verbose)
     factory.training.task = "joint"
     factory.optimizer = OptimizerConfig(initial_learning_rate=0., schedule="constant", name="sgd")
     factory.model.name = "dit_classifier"
     raw, wrapper_options = _model_options(config)
-    raw.update({"num_classes": len(classes), "image_size": 32, "channels": 3, "build": True})
+    # The native head grows at session entry; the independent frozen readout uses all scheduled classes.
+    raw.update({"num_classes": None, "image_size": image_shape[0], "channels": image_shape[-1], "build": True})
     wrapper_options.update({"noise_distil_loss_coef": 0., "clf_distil_loss_coef": 0., "trainable_teacher": False})
     factory.model.kwargs = raw
     factory.model.wrapper_kwargs = wrapper_options
+    pretrained = None
+    replay_identity = None
+    # Avoid loading a frozen generator when no later consolidation can consume its images.
+    if settings.consolidation_use_generated_replay and settings.consolidation_epochs and len(groups) > 1:
+        from semantic_consolidation.generative_replay import PretrainedReplayGenerator
+
+
+        pretrained = PretrainedReplayGenerator(options.pretrained_generator_config, verbose=bool(verbose))
+        # Equal geometry and numeric IDs do not make different dataset classes interchangeable.
+        if pretrained.dataset_name != str(config.dataset.name).lower():
+            raise ValueError("Pretrained generator dataset must match the standalone experiment dataset.")
+        # The source cannot silently reinterpret image geometry or external class columns.
+        if pretrained.image_shape != tuple(train_x.shape[1:]) or not set(class_order).issubset(pretrained.class_ids):
+            raise ValueError("Pretrained generator geometry and class vocabulary must cover the standalone experiment.")
+        # Each supported budget mode uses the same definition as ordinary continual replay.
+        if continual.replay_budget_mode not in ("legacy", "fixed_total", "match_current"):
+            raise ValueError("Unsupported standalone consolidation replay_budget_mode.")
+        # A fixed total cannot infer its required row count from the per-class fallback.
+        if continual.replay_budget_mode == "fixed_total" and continual.replay_old_examples is None:
+            raise ValueError("fixed_total consolidation replay requires replay_old_examples.")
+        replay_identity = {
+            "generator": pretrained.identity, "budget_mode": continual.replay_budget_mode, 
+            "old_examples": continual.replay_old_examples, 
+            "samples_per_class": (continual.generative_model_kwargs or {}).get("samples_per_class", 1000), 
+            "batch_size": continual.replay_generation_batch_size or config.training.batch_size
+        }
+        # Constructing the frozen generator must not select the student's RNG streams.
+        configure_runtime(dtype_policy="float32", deterministic_ops=config.training.deterministic_ops, seed=seed)
     wrapper = get_model(factory)
     trainer = TMCLTrainer(wrapper, groups, settings)
     trainer.adapter.readout_spec(readout.last_layers if readout.method == "linear" else 1)
     manifest = {
         "method": "standalone_tmcl", "trainer_identity": trainer.identity, "class_order": class_order, 
         "task_groups": original_groups, "dataset_seed": dataset_seed, "settings": asdict(settings), 
-        "runtime": _runtime_identity(config, len(groups)), 
+        "runtime": _runtime_identity(config, len(groups)), "generated_replay": replay_identity, 
         "readout": asdict(readout), "evaluation_source": "official_test" if final else "held_out_training_validation", 
         "labelled_rows": {str(index): rows.tolist() for index, rows in labelled.items()}, 
         "data": {key: _array_identity(value) for key, value in (
@@ -392,7 +585,7 @@ def run_experiment(config: object) -> dict[str, object]:
         # A boundary may be resumed only under the exact original experiment identity.
         if fingerprint_state(previous_manifest) != fingerprint_state(manifest):
             raise ValueError("Standalone TMCL resume changed its data, schedule, source or evaluation protocol.")
-        trainer.restore(resume)
+        trainer.restore(resume, verbose=verbose)
         existing = sorted(checkpoint_root.glob("task-[0-9][0-9][0-9][0-9]"))
         # Resuming an older or occupied partial sequence must fail before repeating training.
         if len(existing) != len(trainer.records) or existing[-1] != resume:
@@ -413,35 +606,79 @@ def run_experiment(config: object) -> dict[str, object]:
     continual.class_order_mode = continual.task_order_mode = "fixed"
     continual.checkpoint_dir = str(checkpoint_root)
     save_config(config, destination / "config.yaml")
+    # Each run keeps its semantic events with its configured TensorBoard output.
+    if config.training.tensorboard:
+        log_root = Path(config.training.tensorboard_path or destination / "tensorboard")
+        trainer.tensorboard_path = log_root / (config.training.project_tag or "run") / "semantic"
     train_x = np.asarray(wrapper.preprocess(train_x), dtype="float32")
     eval_x = np.asarray(wrapper.preprocess(eval_x), dtype="float32")
     for index in range(len(trainer.records), len(groups)):
         current = np.flatnonzero(np.isin(train_y, groups[index]))
-        trainer.run_session(train_x[current], train_x[labelled[index]], train_y[labelled[index]], verbose=config.training.verbose)
-        trainer.save(checkpoint_root)
+        generated = None
+        replay_seed = derive_seed(seed, "tmcl_pretrained_replay", index)
+        # Task one has no previously introduced class to generate.
+        if pretrained is not None and index:
+            old_classes = [label for group in groups[:index] for label in group]
+            count = int(
+                _matched_current_class_count(train_y[current], groups[index]) * len(old_classes)
+                if continual.replay_budget_mode == "match_current"
+                else continual.replay_old_examples if continual.replay_budget_mode == "fixed_total"
+                else replay_identity["samples_per_class"] * len(old_classes)
+            )
+            # Enabled replay must supply actual old examples to the core phase.
+            if count < 1:
+                raise ValueError("Enabled standalone consolidation replay needs a nonempty old-image budget.")
+            replay_labels = _balanced_generation_labels(old_classes, count, np.random.default_rng(replay_seed))
+            external_labels = np.asarray([class_order[label] for label in replay_labels], dtype="int64")
+            # Label the generation pass before the sampler starts its reverse updates.
+            if verbose:
+                print(f"Task {index + 1}/{len(groups)} generating {count} pretrained replay images", flush=True)
+            generated = np.asarray(wrapper.preprocess(_native_images(pretrained.sample(
+                external_labels, replay_identity["batch_size"], seed=replay_seed
+            ), wrapper.network)), dtype="float32")
+        joint = {}
+        # The primary joint objective receives full labels only when consolidation executes.
+        if settings.consolidation_joint_loss_weight != 0 and settings.consolidation_epochs:
+            joint = {"joint_images": train_x[current], "joint_labels": train_y[current]}
+            # The generator's conditioning labels identify optional supervised replay rows.
+            if generated is not None:
+                joint["joint_images"] = np.concatenate((joint["joint_images"], generated))
+                joint["joint_labels"] = np.concatenate((joint["joint_labels"], replay_labels))
+        record = trainer.run_session(
+            train_x[current], train_x[labelled[index]], train_y[labelled[index]], 
+            generated_images=generated, verbose=verbose, **joint
+        )
+        # Record source labels and seed only for a pool actually supplied to consolidation.
+        if generated is not None:
+            record["generated_replay_source"] = {"kind": "pretrained", "seed": replay_seed, 
+                                                 "class_ids": external_labels.tolist()}
+        trainer.save(checkpoint_root, verbose=verbose)
     records = deepcopy(trainer.records)
     checkpoints = sorted(checkpoint_root.glob("task-[0-9][0-9][0-9][0-9]"))
-    del trainer, wrapper
+    del trainer, wrapper, pretrained
     tf.keras.backend.clear_session()
     gc.collect()
     readouts = []
     for index, checkpoint in enumerate(checkpoints):
         wrapper = get_model(factory)
         trainer = TMCLTrainer(wrapper, groups, settings)
-        trainer.restore(checkpoint)
+        trainer.restore(checkpoint, verbose=verbose)
+        # Identify the representation boundary scored by this frozen readout.
+        if verbose:
+            print(f"Task {index + 1}/{len(groups)} frozen {readout.method} readout", flush=True)
         common = {"task_classes": groups, "feature_batch_size": readout.feature_batch_size}
         # Each estimator has its own declared hyperparameters and finite frozen feature endpoint.
         if readout.method == "linear":
             result = linear_evaluate(
                 trainer.adapter, train_x, train_y, eval_x, eval_y, classes, 
                 epochs=readout.epochs, batch_size=readout.batch_size, last_layers=readout.last_layers, 
-                base_learning_rate=readout.base_learning_rate, verbose=config.training.verbose, 
+                base_learning_rate=readout.base_learning_rate, verbose=verbose, 
                 seed=manifest["runtime"]["readout_seeds"][index], **common
             )
         # kNN does not fit a trainable readout head.
         else:
             result = knn_evaluate(trainer.adapter, train_x, train_y, eval_x, eval_y, classes, 
-                                  neighbors=readout.neighbors, temperature=readout.temperature, **common)
+                                  neighbors=readout.neighbors, temperature=readout.temperature, verbose=verbose, **common)
         readouts.append(result)
         del trainer, wrapper
         tf.keras.backend.clear_session()
@@ -455,7 +692,10 @@ def run_experiment(config: object) -> dict[str, object]:
                 "class_order": class_order, "task_classes": original_groups, 
                 "accuracies": [float(np.mean(row[:index + 1])) for index, row in enumerate(matrix)], 
                 "official_test_evaluated": final, "ordinary_joint_fitting_executed": False, 
-                "representation_image_replay": False, "manifest": manifest}
+                "representation_image_replay": any(record["image_replay"] for record in records), "manifest": manifest}
     (destination / "tmcl_results.json").write_text(json.dumps(json_value(evidence), indent=2, allow_nan=False), encoding="utf-8")
+    # Print the location only after the final results are available.
+    if verbose:
+        print(f"Semantic consolidation results saved to {destination}", flush=True)
     return {"model": {"continual_details": evidence}, "history": {"tmcl_sessions": records}, 
             "evaluations": {"tmcl": evidence}, "results_path": str(destination)}

@@ -19,7 +19,7 @@ import numpy as np
 from collections.abc import Callable, Mapping, Sequence
 
 from .config import Config, normalize_training_task, resolve_continual_schedule
-from .hpo.hpo_process import dataset_load_lock
+from .file_lock import dataset_load_lock
 
 
 DatasetArrays = tuple[

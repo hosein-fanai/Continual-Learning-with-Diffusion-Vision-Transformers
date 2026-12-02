@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 from types import SimpleNamespace
 import unittest
 
@@ -112,10 +114,15 @@ class TMCLEvaluationTests(unittest.TestCase):
     def test_native_linear_probe_has_full_budget_and_epoch_cosine(self) -> None:
         """A real project DNN head trains separately while encoder state remains exact."""
 
-        result = linear_evaluate(
-            self.adapter, self.train, self.labels, self.images, np.asarray([7, 3]), [7, 3], 
-            task_classes=[[7], [3]], epochs=2, batch_size=4, feature_batch_size=3, seed=19
-        )
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = linear_evaluate(
+                self.adapter, self.train, self.labels, self.images, np.asarray([7, 3]), [7, 3], 
+                task_classes=[[7], [3]], epochs=2, batch_size=4, feature_batch_size=3, verbose=True, seed=19
+            )
+        self.assertIn("TMCL extracting flipped frozen features for 8 images", output.getvalue())
+        self.assertIn("TMCL linear readout prediction", output.getvalue())
+        self.assertIn("TMCL linear readout accuracy=", output.getvalue())
         self.assertEqual(result["optimizer_updates"], 4)
         self.assertEqual(result["metrics"]["count"], 2)
         self.assertEqual(result["train_rows"], 8)
@@ -128,10 +135,20 @@ class TMCLEvaluationTests(unittest.TestCase):
     def test_knn_endpoint_uses_last_layer_and_all_bank_rows(self) -> None:
         """The readout bank uses all rows with an independent clean endpoint."""
 
-        result = knn_evaluate(
-            self.adapter, self.train, self.labels, self.images, np.asarray([7, 3]), [7, 3], 
-            neighbors=3, feature_batch_size=3
-        )
+        for verbose in (False, True):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = knn_evaluate(
+                    self.adapter, self.train, self.labels, self.images, np.asarray([7, 3]), [7, 3], 
+                    neighbors=3, feature_batch_size=3, verbose=verbose
+                )
+            # Verify the verbose run identifies both the feature and prediction stages.
+            if verbose:
+                self.assertIn("TMCL extracting clean frozen features for 8 images", output.getvalue())
+                self.assertIn("TMCL kNN prediction", output.getvalue())
+            # Quiet evaluation must suppress progress all the way through prediction.
+            else:
+                self.assertEqual(output.getvalue(), "")
         self.assertEqual(result["bank_rows"], 8)
         self.assertEqual(result["feature_spec"]["last_layers"], 1)
         self.assertEqual(result["metrics"]["accuracy"], 1.)

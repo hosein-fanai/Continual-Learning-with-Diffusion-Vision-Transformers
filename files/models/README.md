@@ -3,9 +3,8 @@
 This directory stores trained weights and historical Keras models. It is
 distinct from `diffusion/models/`, which contains Python architecture source.
 
-- `DiT/` and `DiTCLF/` pair experiment configuration fragments with HDF5
-  weights.
-- `hyperas/` contains older CIFAR hyperparameter-search models and logs.
+`DiT/` and `DiTCLF/` pair experiment configuration fragments with HDF5
+weights.
 
 Load a current diffusion checkpoint only into an architecture created with the
 same constructor configuration:

@@ -26,16 +26,6 @@ contain:
 - generated image grids; and
 - progressive denoising GIFs under `gifs/` or still images under `images/`.
 
-HPO studies live under `files/results/hpo/<task>/<model>/<dataset>/` with a resumable
-`study.db`, `trials.csv`, and the exact input YAML for every trial. Individual
-runs are stored in that study's `runs/` directory. TensorBoard logs use compact
-dataset-specific paths under `files/results/hpo/_tb/`; the parameter-value sequence
-in each custom event filename follows alphabetical parameter-name order, while
-the event text summary and resolved `config.yaml` retain the complete mapping.
-Every successful HPO run also contains `objectives.csv` and an animated
-training-history GIF, so classification-only trials have the same artifact
-coverage as generative trials.
-
 `common.train.train_model` creates and updates training artifacts;
 `common.train.report` writes final reports and samples in that execution's reserved
 directory. The allocator never reuses an occupied directory. Preserve existing
@@ -55,11 +45,9 @@ each with seeds 1103, 2207 and 3301. Optional notebook-10 collection requires al
 21 streams. Notebook 02 is preserved but its CIFAR-10 platform runs are excluded;
 no CIFAR-10 platform comparison can be reported from this plan.
 
-This is a **test-informed benchmark** because earlier official-test HPO informed
-the recipe. The current joint LR is 0.001 with cosine decay; primary timestep
-ensemble weights are classifier 1.0 and distillation head 0.0. See the
-[thesis recipe and interpretation](../notebooks/thesis/HYPERPARAMETER_RATIONALE.md)
-for the complete settings and separate reference cosine durations.
+This is a **test-informed benchmark** because earlier official-test measurements
+informed the recipe. The joint learning rate is 0.001 with cosine decay. The
+primary timestep ensemble uses classifier weight 1.0 and distillation-head weight 0.0.
 
 The previous `minimum_v5_tf220` 24-run design remains a historical record and
 requires its matching archived source for reproduction. The revised 21-run
@@ -78,10 +66,7 @@ to the active checkout, in addition to the notebook files.
 
 ## Recovered remote evidence
 
-The [2026-10-09 recovery index](recovered_workspace_20261009/README.md) maps
-selected remote experiment records into their related result directories,
-retains checksums and conflicting historical versions, and records missing
-backup entries. It includes joint-classifier, DiT HPO, concurrency, OOM and
-validation-source evidence. Read its protocol notes before comparing old
-holdout-based HPO records with official-test-informed studies. This is an
-artifact recovery, not a new training or evaluation campaign.
+The recovered experiment records retain checksums, conflicting historical
+versions and a list of missing backup entries. Check the validation split in
+each record before comparing a training-holdout score with a score that used
+the official test set.

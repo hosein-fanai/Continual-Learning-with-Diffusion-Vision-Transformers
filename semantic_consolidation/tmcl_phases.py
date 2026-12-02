@@ -1,10 +1,11 @@
-"""Current-image TMCL phases using the native TensorFlow DiT feature path.
+"""TMCL phases using current images and optional generated consolidation rows.
 
 Acquisition updates only the selected new-class modulation with one-versus-rest
 OPL. Pretraining uses view invariance (VI). Consolidation uses VI plus modulation
 invariance (MI): the first view is unmodulated and differentiable, while the
 remaining views use independently sampled retained gates and stopped CURRENT
-encoder/projector outputs. Neither phase invokes classifier CE or diffusion loss.
+encoder/projector outputs. Optional primary joint supervision adds classifier
+CE and denoising losses only to consolidation's same selected-variable update.
 
 The protocol follows tmcl/main_tmcl.py at upstream commit
 2cb306cc5cbe6d13a3dd4991998ee3e7c2948c8b. Native TensorFlow image augmentation,
@@ -18,12 +19,14 @@ session's unmodulated encoder and VI projector, before that session's head reset
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import tensorflow as tf
 
 from common.keras_compat import format_variable_name
 from common.runtime import derive_seed
-from semantic_consolidation.augmentation import acquisition_augmentation, consolidation_views
+from semantic_consolidation.augmentation import acquisition_augmentation, consolidation_views, native_image_shape
 from semantic_consolidation.objectives import (
     multiview_barlow_loss, orthogonal_projection_loss, state_invariance_loss
 )
@@ -199,10 +202,12 @@ def modulation_decay_vector(bank: object, start: float, end: float) -> tf.Tensor
 class TMCLPhase(tf.keras.Model):
     """One eager phase driven by step IDs through ``common.train.train_model``.
 
-    ``images`` must contain only current-session clean images in native model
-    coordinates. Labels are used only for acquisition. Consolidation samples
-    images independently of all retained class IDs, so old gates need no old
-    images or replay. The owning trainer validates current-data provenance.
+    ``images`` contains clean images in native model coordinates. Pretraining
+    and acquisition use current-session images only; consolidation may append
+    an explicitly enabled generated suffix. Labels are used only for
+    acquisition. Consolidation samples rows uniformly, independently of all
+    retained class IDs. The owning trainer validates source provenance and
+    keeps update budgets based on the current cohort alone.
 
     ``heads`` has keys ``vi``, ``mi``, ``predictor`` and optional ``si_predictor``.
     It survives initial pretraining into the same session's consolidation;
@@ -220,20 +225,27 @@ class TMCLPhase(tf.keras.Model):
     def __init__(
         self, adapter: object, images: np.ndarray, labels: np.ndarray | None, 
         classes: list[int], settings: object, phase: str, seed: int, 
-        heads: dict[str, tf.keras.Model] | None = None, previous: dict[str, object] | None = None
+        generated_examples: int = 0, 
+        heads: dict[str, tf.keras.Model] | None = None, previous: dict[str, object] | None = None, 
+        joint_images: np.ndarray | None = None, joint_labels: np.ndarray | None = None, 
+        joint_loss: Callable | None = None
     ) -> None:
-        """Bind one current cohort and phase-specific trainable allowlist.
+        """Bind one image pool and phase-specific trainable allowlist.
 
         Args:
             adapter: Native clean-feature adapter with a retained modulation bank.
-            images: Current clean NHWC RGB images; no historical replay rows.
+            images: Current clean native NHWC images, then optional generated rows.
             labels: Aligned sparse class IDs for acquisition; otherwise ignored.
             classes: New acquisition classes, or all retained MI gate IDs.
             settings: TMCLSettings containing objective, batch and head controls.
             phase: ``pretrain``, ``acquisition`` or ``consolidation``.
             seed: Explicit independent sampler/augmentation/head seed.
+            generated_examples: Number of appended generated consolidation rows.
             heads: Optional existing projector mapping from the same session.
             previous: Frozen previous-session adapter and VI projector, or None initially.
+            joint_images: Optional separate full-current-prefix supervised model-coordinate pool.
+            joint_labels: Aligned global class IDs for that supervised pool.
+            joint_loss: Optimizer-free differentiable primary-loss callback used only in consolidation.
 
         Raises:
             ValueError: For incompatible cohort, phase, gate or head structure.
@@ -259,9 +271,28 @@ class TMCLPhase(tf.keras.Model):
         self.images = np.asarray(images, dtype=np.float32)
         self.labels = None if labels is None else np.asarray(labels)
         self.classes = sorted(set(int(class_id) for class_id in classes))
-        # Images must define a nontrivial clean RGB correlation cohort.
-        if self.images.ndim != 4 or self.images.shape[-1] != 3 or len(self.images) < 2:
-            raise ValueError("TMCL needs at least two current NHWC RGB images.")
+        # Images must define a nontrivial cohort with the actual native network's geometry.
+        if (self.images.ndim != 4 or self.images.shape[1:] != native_image_shape(adapter.network)
+                or len(self.images) < 2):
+            raise ValueError("TMCL needs at least two NHWC images matching the native network geometry.")
+        # A generated suffix may occur only in the explicitly enabled consolidation phase.
+        if (type(generated_examples) is not int or generated_examples < 0
+                or generated_examples > len(self.images) - 2
+                or (generated_examples and (phase != "consolidation" or not settings.consolidation_use_generated_replay))):
+            raise ValueError("Generated rows require enabled consolidation and at least two current rows.")
+        self.generated_examples = generated_examples
+        self.current_examples = len(self.images) - generated_examples
+        self.joint_images = joint_images
+        self.joint_labels = joint_labels
+        self.joint_loss = joint_loss
+        # Only consolidation may combine the optional supervised loss with representation gradients.
+        if (any(value is not None for value in (joint_images, joint_labels, joint_loss))
+                and (phase != "consolidation" or settings.consolidation_joint_loss_weight == 0
+                     or joint_images is None or joint_labels is None or not callable(joint_loss))):
+            raise ValueError("Joint inputs require a complete enabled consolidation objective.")
+        # Direct phase construction must not silently omit an enabled joint objective.
+        if phase == "consolidation" and settings.consolidation_joint_loss_weight != 0 and joint_loss is None:
+            raise ValueError("Enabled joint consolidation requires a loss callback and aligned supervision.")
         # Class sampling cannot silently omit a requested retained gate.
         if not set(self.classes).issubset(set(adapter.bank.classes)):
             raise ValueError("Every requested TMCL class must have a retained modulation.")
@@ -293,6 +324,10 @@ class TMCLPhase(tf.keras.Model):
         self.rng = np.random.default_rng(seed)
         self.step_number = 0
         self.example_draws = 0
+        self.generated_example_draws = 0
+        self.joint_example_draws = 0
+        self._last_generated_draws = 0
+        self.joint_rng = np.random.default_rng(derive_seed(seed, "joint_sampler"))
         self.view_draws = 0
         self.rejected_acquisition_batches = 0
         self.focus_counts = {class_id: 0 for class_id in self.classes}
@@ -306,6 +341,7 @@ class TMCLPhase(tf.keras.Model):
         self.mi_tracker = tf.keras.metrics.Mean(name="mi")
         self.si_tracker = tf.keras.metrics.Mean(name="si")
         self.opl_tracker = tf.keras.metrics.Mean(name="opl")
+        self.joint_tracker = tf.keras.metrics.Mean(name="joint")
         self.gate_decay = None
         # The released acquisition optimizer uses depth-specific decoupled gate decay.
         if phase == "acquisition":
@@ -360,11 +396,14 @@ class TMCLPhase(tf.keras.Model):
         def augment(images: tf.Tensor, seed: tf.Tensor) -> tuple[tf.Tensor, ...]:
             """Apply the captured stateless policy without entering the model."""
 
-            # Acquisition retains its original flip-only augmentation stream.
+            # RGB acquisition retains flips; native MNIST uses black-padded translations.
             if acquisition:
-                return tuple([acquisition_augmentation(images, seed=seed)])
+                return tuple([acquisition_augmentation(
+                    images, wrapper=wrapper, mnist_augmentation=self.settings.mnist_augmentation, seed=seed
+                )])
             return consolidation_views(
-                images, wrapper=wrapper, num_views=num_views, image_size=None, seed=seed
+                images, wrapper=wrapper, num_views=num_views, image_size=None, 
+                mnist_augmentation=self.settings.mnist_augmentation, seed=seed
             )
 
         return augment
@@ -373,12 +412,17 @@ class TMCLPhase(tf.keras.Model):
     def metrics(self) -> list[tf.keras.metrics.Metric]:
         """Expose objective means to the normal Keras fit/callback lifecycle."""
 
-        return [self.loss_tracker, self.vi_tracker, self.mi_tracker, self.si_tracker, self.opl_tracker]
+        trackers = [self.loss_tracker, self.vi_tracker, self.mi_tracker, self.si_tracker, self.opl_tracker]
+        # The default VI/MI protocol retains its existing metric names.
+        if self.joint_loss is not None:
+            trackers.append(self.joint_tracker)
+        return trackers
 
     def _draw(self) -> tuple[tf.Tensor, int | None, int]:
-        """Draw current rows without consulting historical gate identities."""
+        """Draw image-pool rows without consulting historical gate identities."""
 
         batch_size = self.settings.batch_size
+        self._last_generated_draws = 0
         # Acquisition follows the paper's iid focus and Bernoulli half-positive mixture.
         if self.phase == "acquisition":
             focus = int(self.rng.choice(self.classes))
@@ -399,6 +443,7 @@ class TMCLPhase(tf.keras.Model):
             self.focus_counts[focus] += 1
             return tf.convert_to_tensor(self.images[rows]), focus, positive_count
         rows = self.rng.choice(len(self.images), size=batch_size, replace=True)
+        self._last_generated_draws = int(np.sum(rows >= self.current_examples))
         return tf.convert_to_tensor(self.images[rows]), None, 0
 
     def _variables(self, focus: int | None) -> list[tf.Variable]:
@@ -408,6 +453,14 @@ class TMCLPhase(tf.keras.Model):
         if self.phase == "acquisition":
             return list(self.adapter.bank.variables_for([focus]))
         variables = list(self.adapter.backbone_variables)
+        # Opted-in prediction parameters belong only to supervised consolidation, even for noise aggregation.
+        if self.settings.consolidation_train_denoiser_head:
+            head_variables = self.adapter.denoiser_head_variables
+            head_ids = {id(variable) for variable in head_variables}
+            variables = [variable for variable in variables if id(variable) not in head_ids]
+            # Pretraining and acquisition never open the head under this policy.
+            if self.phase == "consolidation" and self.joint_loss is not None:
+                variables += head_variables
         # VI projector variables are selected only when VI contributes to the objective.
         if self.settings.vi_weight != 0 or self.use_si:
             variables += list(self.heads["vi"].trainable_variables)
@@ -463,6 +516,7 @@ class TMCLPhase(tf.keras.Model):
         mi_loss = tf.constant(0., tf.float32)
         si_loss = tf.constant(0., tf.float32)
         opl_loss = tf.constant(0., tf.float32)
+        joint_parts = None
         gate_counts: dict[int, int] = {}
         with tf.GradientTape(watch_accessed_variables=False) as tape:
             tape.watch([variable if isinstance(variable, tf.Variable) else variable.value for variable in variables])
@@ -512,6 +566,24 @@ class TMCLPhase(tf.keras.Model):
                     mi_loss = self._barlow(tuple([first_prediction]) + targets)
                 loss = (self.settings.vi_weight * vi_loss + self.settings.mi_weight * mi_loss
                         + self.settings.si_weight * si_loss)
+                # Auxiliary primary losses share this tape, clipping norm, and selected-variable update.
+                if self.joint_loss is not None:
+                    joint_rows = self.joint_rng.choice(len(self.joint_images), size=self.settings.batch_size, replace=True)
+                    joint_seed = derive_seed(self.phase_seed, self.step_number, "joint_objective")
+                    with self.adapter.modulated(None, training=True):
+                        joint_parts = self.joint_loss(
+                            tf.convert_to_tensor(self.joint_images[joint_rows]), 
+                            tf.convert_to_tensor(self.joint_labels[joint_rows]), 
+                            seed=joint_seed, training=not bool(self.adapter.frozen_backbone_variables)
+                        )
+                    # A callback must expose one scalar objective and the three declared primary components.
+                    if not isinstance(joint_parts, dict) or set(joint_parts) != {"loss", "noise_loss", "classifier_loss", "barlow_loss"}:
+                        raise ValueError("Joint loss must return loss/noise_loss/classifier_loss/barlow_loss scalars.")
+                    joint_parts = {key: tf.cast(value, tf.float32) for key, value in joint_parts.items()}
+                    for value in joint_parts.values():
+                        tf.debugging.assert_rank(value, 0, message="Joint objective components must be scalar")
+                        tf.debugging.assert_all_finite(value, "Joint objective component is nonfinite")
+                    loss += self.settings.consolidation_joint_loss_weight * joint_parts["loss"]
             tf.debugging.assert_all_finite(loss, "Nonfinite TMCL objective.")
         gradients, gradient_norm = _clip_gradients(
             tape.gradient(loss, variables), self.settings.gradient_clip_norm
@@ -543,6 +615,11 @@ class TMCLPhase(tf.keras.Model):
         self.updated_names.update(format_variable_name(variable) for _, variable in pairs)
         self.step_number += 1
         self.example_draws += len(images)
+        self.generated_example_draws += self._last_generated_draws
+        # Count supervised rows only after the shared optimizer update succeeds.
+        if joint_parts is not None:
+            self.joint_example_draws += self.settings.batch_size
+            self.joint_tracker.update_state(joint_parts["loss"])
         self.view_draws += len(images) * len(views)
         for tracker, value in (
             (self.loss_tracker, loss), (self.vi_tracker, vi_loss), 
@@ -551,6 +628,7 @@ class TMCLPhase(tf.keras.Model):
             tracker.update_state(value)
         self.trace.append({
             "step": self.step_number, "focus_class": focus, "examples": len(images), 
+            "generated_examples": self._last_generated_draws, 
             "augmentation_seed": augmentation_seed, 
             "loss": float(loss.numpy()), "vi": float(vi_loss.numpy()), 
             "mi": float(mi_loss.numpy()), "si": float(si_loss.numpy()), "opl": float(opl_loss.numpy()), 
@@ -558,4 +636,7 @@ class TMCLPhase(tf.keras.Model):
             "gradient_norm_before_clip": float(gradient_norm.numpy()), 
             "rejected_acquisition_batches": self.rejected_acquisition_batches
         })
+        # Default traces remain free of unused supervised-objective fields.
+        if joint_parts is not None:
+            self.trace[-1].update({"joint_" + key: float(value.numpy()) for key, value in joint_parts.items()})
         return {metric.name: metric.result() for metric in self.metrics}

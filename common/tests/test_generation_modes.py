@@ -82,7 +82,7 @@ class GenerationModeTests(unittest.TestCase):
                 patch("common.train.plot_images") as plot, patch("common.train.create_gif") as gif:
             _report_final_visuals(
                 model, "mnist", directory, False, True, True, 9, 9.0, 17, 
-                final_generation_modes=MODES, final_generation_network_name="ema"
+                final_generation_modes=MODES, final_generation_network_name="ema", verbose=True
             )
             manifest = json.loads((Path(directory) / "final-generation-modes.json").read_text())
         self.assertEqual(len(model.calls), 4)
@@ -93,6 +93,8 @@ class GenerationModeTests(unittest.TestCase):
         self.assertEqual(gif.call_count, 4)
         for index, call in enumerate(model.calls):
             self.assertTrue(call["add_null_label"])
+            self.assertTrue(call["verbose"])
+            self.assertTrue(gif.call_args_list[index].kwargs["verbose"])
             self.assertEqual(call["network_name"], "ema")
             self.assertTrue(plot.call_args_list[index].kwargs["has_null_label"])
             np.testing.assert_allclose(plot.call_args_list[index].args[0], (index + 1) / 10)
@@ -113,6 +115,7 @@ class GenerationModeTests(unittest.TestCase):
         self.assertEqual(model.calls[0]["steps"], 17)
         self.assertEqual(model.calls[0]["eta"], 0.25)
         self.assertEqual(model.calls[0]["network_name"], "raw")
+        self.assertFalse(model.calls[0]["verbose"])
 
     def test_ema_request_records_raw_when_wrapper_has_no_ema(self) -> None:
         """Record both requested EMA and effective raw generation when EMA is disabled."""

@@ -28,7 +28,7 @@ from contextlib import nullcontext
 
 from copy import deepcopy
 
-from . import NetworkName, TrainType
+from . import NetworkName, TrainType, validate_barlow_backbone
 
 from common.validation import require
 from common.random import SeedStream
@@ -116,6 +116,7 @@ class DiffusionClassifier(DiffusionModel):
         clf_distil_train_noisified_max_timesteps: int | None = None, 
         clf_distil_test_noisified_max_timesteps: int | None = None, 
         clf_old_class_loss_weight: float = 1., 
+        barlow_loss_coef: float = 0., 
         **kwargs: object
     ) -> None:
         """Initialize classifier-loss behavior around a raw classifier network.
@@ -198,6 +199,12 @@ class DiffusionClassifier(DiffusionModel):
             clf_loss_coef (float): Scalar multiplier for classifier
                 cross-entropy, default ``8.6e-3``.
                 Defaults to ``0.0086``.
+            barlow_loss_coef (float): Optional training-only multiview Barlow
+                coefficient on clean, null-conditioned native RGB DiT classifier
+                features. Uses four views, scale 0.1 and redundancy weight 0.005,
+                without a new projector. V1 adds it to the joint update; V2 adds
+                it only to its discriminator update. Zero creates no Barlow
+                stream or tracker and performs no extra forward pass. Defaults to 0.
             clf_old_class_loss_weight (float): Nonnegative relative weight of
                 previous-task class rows in primary training cross-entropy.
                 Multiplies the existing row mask, then normalizes by its weighted
@@ -326,6 +333,14 @@ class DiffusionClassifier(DiffusionModel):
             self._random_streams["classifier_batch"] = SeedStream(
                 derive_seed(self.seed, "diffusion", "classifier_batch"), 
                 name=f"{self.name}__classifier_batch_random"
+            )
+
+        # The optional feature objective owns an independent checkpointed augmentation stream.
+        if self.barlow_loss_coef != 0.:
+            validate_barlow_backbone(self)
+            self._random_streams["barlow"] = SeedStream(
+                derive_seed(self.seed, "diffusion", "barlow"), 
+                name=f"{self.name}__barlow_random"
             )
 
         self.clf_train_noisified_max_timesteps = 0 if self.clf_train_noisified_max_timesteps is None \
@@ -1617,9 +1632,13 @@ class DiffusionClassifier(DiffusionModel):
             name="clf_distil_loss"
         )
         self.previous_teacher_clf_loss_tracker = metrics.Mean(
-            dtype=stable_dtype, name="previous_teacher_clf_loss")
+            dtype=stable_dtype, 
+            name="previous_teacher_clf_loss"
+        )
         self.current_teacher_clf_loss_tracker = metrics.Mean(
-            dtype=stable_dtype, name="current_teacher_clf_loss")
+            dtype=stable_dtype, 
+            name="current_teacher_clf_loss"
+        )
         self.total_accuracy_tracker = metrics.SparseCategoricalAccuracy(
             dtype=stable_dtype, 
             name="total_accuracy"
@@ -1637,6 +1656,9 @@ class DiffusionClassifier(DiffusionModel):
             dtype=stable_dtype, 
             name="clf_distil_acc"
         )
+        # Track the feature loss only when the classifier optimizes it.
+        if self.barlow_loss_coef != 0.:
+            self.barlow_loss_tracker = metrics.Mean(dtype=stable_dtype, name="barlow_loss")
 
     def _reset_classifier_teacher_metrics(self) -> None:
         """Reset accumulated per-role classifier losses after teacher replacement.
@@ -1784,6 +1806,14 @@ class DiffusionClassifier(DiffusionModel):
             # Native wrappers and snapshots carry optional forward-process metadata.
             if known is not None and known != getattr(self, name):
                 raise ValueError(f"{role}_teacher_network {name} must match the student.")
+
+    def _refresh_jit_support(self) -> None:
+        """Retain native tracing support while excluding non-XLA multiview crops."""
+
+        super()._refresh_jit_support()
+        # The shared augmentation uses corner-aligned ResizeBicubic with data-dependent crops.
+        if getattr(self, "barlow_loss_coef", 0.) != 0.:
+            self.supports_jit = False
 
     def _training_optimizers(self) -> tuple:
         """Expose joint and optional phase-specific optimizers for independence checks.
@@ -2546,7 +2576,9 @@ class DiffusionClassifier(DiffusionModel):
             self.total_accuracy_tracker, 
             self.accuracy_tracker, 
             self.clf_ctr_accuracy_tracker, 
-            self.clf_distil_acc_tracker
+            self.clf_distil_acc_tracker, 
+            *([self.barlow_loss_tracker] if self.barlow_loss_coef != 0. else []), 
+            *([self._tmcl_joint_pretraining.metric] if getattr(self, "_tmcl_joint_pretraining", None) is not None else [])
         ]
 
     def compile(self, **kwargs: object) -> None:
@@ -2649,8 +2681,9 @@ class DiffusionClassifier(DiffusionModel):
             )
         # Restrict classifier metrics and loss to the configured leading timesteps.
         if self.mask_by_t_threshold:
+            mask_times = classifier_t if getattr(self, "_train_part", None) == "joint" else t
             clf_loss_mask = clf_loss_mask * tf.cast(
-                t <= self.filter_t_threshold, 
+                mask_times <= self.filter_t_threshold, 
                 dtype=stable_dtype
             )
 
@@ -2694,7 +2727,9 @@ class DiffusionClassifier(DiffusionModel):
         )
 
         separate_classifier = not split_batch and (clean_classifier or capped_classifier or null_classifier)
-        with tf.GradientTape() as tape:
+        semantic = getattr(self, "_tmcl_joint_pretraining", None)
+        # A combined first-task fit can have independent projector and V2 optimizer groups.
+        with tf.GradientTape(persistent=semantic is not None or getattr(self, "_train_part", None) == "joint") as tape:
             forward_outputs = self.forward(
                 "raw", forward_x, forward_t, forward_t, 
                 cond_labels=forward_labels, 
@@ -2786,8 +2821,21 @@ class DiffusionClassifier(DiffusionModel):
             )
 
             loss = loss1 + loss2
+            # The clean feature objective shares this joint update and uses every input row.
+            if self.barlow_loss_coef != 0.:
+                barlow_loss = self.compute_barlow_loss(
+                    x0, seed=self._random_streams["barlow"].next_seed(), training=True
+                )
+                loss += tf.cast(self.barlow_loss_coef, stable_dtype) * tf.cast(barlow_loss, stable_dtype)
+            # Optional TMCL pretraining participates in the same native loss and optimizer update.
+            if semantic is not None:
+                loss += tf.cast(semantic.weight, stable_dtype) * tf.cast(semantic.loss(x0), stable_dtype)
 
         self.apply_grads(tape, loss)
+        # Projector-only optimizer slots belong to TMCL across the remaining sessions.
+        if semantic is not None:
+            semantic.update_projector(tape, loss)
+        del tape
         self.update_ema()
 
         diffusion_classes, diffusion_labels = classes, cfg_labels
@@ -2851,6 +2899,14 @@ class DiffusionClassifier(DiffusionModel):
                 clf_acc_mask
             ) if self.use_clf_distil_loss else None
         ))
+
+        # Report the optional training feature objective only when it was evaluated.
+        if self.barlow_loss_coef != 0.:
+            self.barlow_loss_tracker.update_state(barlow_loss, sample_weight=tf.cast(tf.shape(x0)[0], stable_dtype))
+            results[self.barlow_loss_tracker.name] = self.barlow_loss_tracker.result()
+        # Keep the VI component visible alongside the ordinary denoiser and classifier metrics.
+        if semantic is not None:
+            results[semantic.metric.name] = semantic.metric.result()
 
         return results
 
@@ -2933,6 +2989,10 @@ class DiffusionClassifier(DiffusionModel):
         )
 
         # Evaluation keeps null conditioning with the selected classifier corruption.
+        clf_acc_mask = classifier_t <= self.filter_t_threshold if (
+            getattr(self, "_test_part", None) == "joint" and 
+            self.mask_by_t_threshold
+        ) else None
         class_outputs = self.get_network(self.test_network_name).predict_class(
             (classifier_x, classifier_t, uncond_labels), 
             max_encoder_num=None, 
@@ -2956,6 +3016,7 @@ class DiffusionClassifier(DiffusionModel):
             classes, None, None, None, None, 
             classes_pred, clf_z_vals_list, 
             clf_regs_list, distil_classes, 
+            clf_loss_mask=clf_acc_mask, 
             clf_train_type="uncond", 
             kl_train_type="uncond", 
             ctr_train_type="uncond", 
@@ -2989,6 +3050,7 @@ class DiffusionClassifier(DiffusionModel):
             clf_loss, 
             classes, 
             classes_pred, 
+            clf_acc_mask=clf_acc_mask, 
             clf_kl_loss=kl_loss2, 
             clf_ctr_loss=ctr_loss2, 
             clf_distil_loss=clf_distil_loss, 
@@ -2998,12 +3060,14 @@ class DiffusionClassifier(DiffusionModel):
             clf_ctr_mask=self._classifier_ctr_metric_mask(
                 classes, 
                 teacher_labels, 
-                replay_mask
+                replay_mask, 
+                clf_acc_mask
             ) if self.use_clf_ctr_loss else None, 
             clf_distil_acc_mask=self._distillation_metric_mask(
                 classes, 
                 teacher_labels, 
-                replay_mask
+                replay_mask, 
+                clf_acc_mask
             ) if self.use_clf_distil_loss else None
         ))
 
@@ -3047,6 +3111,11 @@ class DiffusionClassifier(DiffusionModel):
             the entry coefficients. Completed optimizer updates are retained.
         """
 
+        semantic = getattr(self, "_tmcl_joint_pretraining", None)
+        # An ordinary best-epoch restore must also restore that epoch's semantic projector.
+        if semantic is not None:
+            kwargs["callbacks"] = semantic.fit_callbacks(kwargs.get("callbacks"))
+        
         initial_epoch = kwargs.get("initial_epoch", 0)
         # Preserve the ordinary fit path when no warmup epochs remain.
         if denoiser_warmup_epochs <= 0 or initial_epoch >= denoiser_warmup_epochs:
@@ -4204,6 +4273,137 @@ class DiffusionClassifier(DiffusionModel):
                          {key: output_dict_u.get(key) for key in keys})])
 
         return outputs
+
+    def compute_barlow_loss(
+        self, 
+        model_images: tf.Tensor, 
+        seed: int | tf.Tensor, 
+        training: bool = True, 
+        **network_options: NetworkName
+    ) -> tf.Tensor:
+        """Compute four-view Barlow loss on the final classifier features.
+
+        Images are in model coordinates. Each augmented view uses timestep zero
+        and CFG-null conditioning. Pass ``network_name="ema"`` to select EMA
+        features. The default uses the raw network.
+        """
+
+        from semantic_consolidation.augmentation import consolidation_views
+        from semantic_consolidation.objectives import multiview_barlow_loss
+
+
+        validate_barlow_backbone(self)
+        network_options.setdefault("network_name", "raw")
+        network = self.get_network(**network_options)
+        views = consolidation_views(
+            model_images, 
+            self, 
+            seed, 
+            num_views=4, 
+            image_size=None
+        )
+        times = tf.zeros(tf.shape(model_images)[:1], dtype=tf.int32)
+        
+        features = []
+        for view in views:
+            outputs = network.predict_class(
+                (view, times, tf.zeros_like(times)), 
+                max_encoder_num=None, 
+                full_return=True, 
+                training=training
+            )
+            features.append(network.classifier_feature_extractor(
+                outputs[2][-1], 
+                training=training
+            ))
+        
+        return multiview_barlow_loss(features, off_diagonal_weight=.005, scale=.1)
+
+    def compute_joint_primary_losses(
+        self, 
+        model_images: tf.Tensor, 
+        classes: tf.Tensor, 
+        seed: int | tf.Tensor, 
+        training: bool = True, 
+        **network_options: NetworkName
+    ) -> dict[str, tf.Tensor]:
+        """Return primary noise/clean CE/optional Barlow for an externally owned tape.
+
+        Images use model coordinates and labels use native output columns.
+        Pass ``network_name="ema"`` to use EMA for every component. The default
+        uses the raw network. Corruption uses stateless draws from the supplied
+        seed and respects the configured training timestep range and CFG settings.
+        The returned components are unweighted. Their sum in ``loss`` uses
+        noise_loss_coef, clf_loss_coef and barlow_loss_coef. This objective
+        excludes KD, image/token/KL auxiliaries, old-class weighting, row masks
+        and ensemble replacement. Native layers honor ``training``. The caller
+        owns gradient application, metric updates and EMA updates.
+        """
+
+        from semantic_consolidation.augmentation import _seed_pair
+
+
+        network_name = network_options.setdefault("network_name", "raw")
+        network = self.get_network(**network_options)
+        images = tf.cast(tf.convert_to_tensor(model_images), self.dtype_policy.variable_dtype)
+        classes = tf.convert_to_tensor(classes)
+        # These inputs must identify real class columns and an epsilon-prediction diffusion model.
+        if not classes.dtype.is_integer or not self.use_cfg or self.swap_noise_image:
+            raise ValueError("Joint TMCL losses require integer class columns and native CFG diffusion.")
+        checks = [
+            tf.debugging.assert_rank(images, 4), tf.debugging.assert_rank(classes, 1), 
+            tf.debugging.assert_equal(tf.shape(images)[0], tf.shape(classes)[0]), 
+            tf.debugging.assert_greater_equal(classes, tf.cast(0, classes.dtype)), 
+            tf.debugging.assert_less(classes, tf.cast(network.num_classes, classes.dtype))
+        ]
+        with tf.control_dependencies(checks):
+            images = tf.identity(images)
+        pair = _seed_pair(seed)
+        lower, upper = int(self.train_noisified_min_timesteps), int(self.train_noisified_max_timesteps)
+        batch_shape = tf.shape(classes)
+        # Match the native clean-only corruption convention without an invalid uniform interval.
+        if lower == upper == 0:
+            times = tf.zeros(batch_shape, dtype=tf.int32)
+            noises = tf.zeros_like(images)
+            noisy = images
+        # A nonempty training interval uses stateless ordinary forward-process corruption.
+        else:
+            # Invalid coupled bounds cannot define the requested timestep distribution.
+            if not 0 <= lower < upper <= self.timesteps:
+                raise ValueError("Joint primary losses require a valid training timestep interval.")
+            times = tf.random.stateless_uniform(
+                batch_shape, minval=lower, maxval=upper, 
+                seed=tf.random.experimental.stateless_fold_in(pair, 0), dtype=tf.int32
+            )
+            noises = tf.random.stateless_normal(
+                tf.shape(images), seed=tf.random.experimental.stateless_fold_in(pair, 1), dtype=images.dtype
+            )
+            noisy = self.q_sample(images, times, noises)
+        conditions = classes + tf.cast(1, classes.dtype)
+        dropped = tf.random.stateless_uniform(
+            batch_shape, seed=tf.random.experimental.stateless_fold_in(pair, 2)
+        ) < self.p_uncond
+        conditions = tf.where(dropped, tf.zeros_like(conditions), conditions)
+        prediction = self.forward(
+            network_name, noisy, times, times, cond_labels=conditions, uncond_labels=tf.zeros_like(conditions), 
+            scale=self.train_cfg_scale, training=training
+        )[1]
+        noise_loss = tf.reduce_mean(self._compute_base_loss(noises, prediction))
+        clean_times = tf.zeros(batch_shape, dtype=tf.int32)
+        probabilities = network.predict_class(
+            (images, clean_times, tf.zeros_like(classes)), max_encoder_num=None, training=training
+        )
+        classifier_loss = tf.reduce_mean(self.scce_loss_fn(classes, probabilities))
+        stable_dtype = self.dtype_policy.variable_dtype
+        noise_loss = tf.cast(noise_loss, stable_dtype)
+        classifier_loss = tf.cast(classifier_loss, stable_dtype)
+        barlow_loss = tf.cast(self.compute_barlow_loss(
+            images, network_name=network_name, seed=tf.random.experimental.stateless_fold_in(pair, 3), training=training
+        ), stable_dtype) if self.barlow_loss_coef != 0. else tf.zeros((), dtype=stable_dtype)
+        total = (tf.cast(self.noise_loss_coef, stable_dtype) * noise_loss
+                 + tf.cast(self.clf_loss_coef, stable_dtype) * classifier_loss
+                 + tf.cast(self.barlow_loss_coef, stable_dtype) * barlow_loss)
+        return {"loss": total, "noise_loss": noise_loss, "classifier_loss": classifier_loss, "barlow_loss": barlow_loss}
 
     def compute_clf_loss(
         self, 
@@ -5416,9 +5616,14 @@ if __name__ == "__main__":
 
     network = DiTClassifier()
     model = DiffusionClassifier(network=network)
+    
     model.compile()
     images = tf.zeros([1, network.image_size, network.image_size, network.channels])
     timesteps = tf.zeros([1], dtype=tf.int32)
     labels = tf.ones([1], dtype=tf.int32)
     outputs = model.call_network(images, timesteps, labels)
-    print(tf.nest.map_structure(lambda value: value.shape if tf.is_tensor(value) else value, outputs))
+    
+    print(tf.nest.map_structure(
+        lambda value: value.shape if tf.is_tensor(value) else value, 
+        outputs
+    ))

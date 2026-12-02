@@ -230,6 +230,153 @@ class TMCLAdapterTests(unittest.TestCase):
         self.assertEqual(adapter.readout_features(self.images, 2).shape, (4, 16))
         self.assertEqual({item["key"].split("/")[0] for item in adapter.bank.sites}, {"block_0", "block_1"})
 
+    def test_classifier_scope_freezes_outside_weights_and_training_state(self) -> None:
+        """Selected blocks train while shared/head weights and random states remain exact."""
+
+        wrapper = make_wrapper({
+            "vit_block_dropout_rate": .25, "vit_block_attention_dropout_rate": .25, 
+            "clf_vit_block_dropout_rate": .25, "clf_vit_block_attention_dropout_rate": .25, 
+            "classifier_dropout_rate": .25
+        })
+        adapter = TMCLDiTAdapter(wrapper, backbone_scope="classifier", seed=61)
+        adapter.bank.add([0, 1])
+        blocks = [stage[wrapper.network.VTB] for stage in wrapper.network.clf_layers_dicts
+                  if wrapper.network.VTB in stage]
+        owned_ids = {id(variable) for block in blocks for variable in block.variables}
+        expected = [variable for variable in wrapper.network.trainable_variables if id(variable) in owned_ids]
+        self.assertEqual([id(value) for value in adapter.backbone_variables], [id(value) for value in expected])
+        self.assertEqual(adapter.modulation_blocks, {"encoder": [], "classifier": [1]})
+        self.assertEqual(adapter.trainable_blocks, {"encoder": [], "classifier": [1]})
+        self.assertEqual(len(adapter.bank.sites), 6)
+        frozen = adapter.frozen_backbone_variables
+        self.assertEqual({id(value) for value in frozen}, 
+                         {id(value) for value in wrapper.network.variables} - owned_ids)
+        before = [value.numpy().copy() for value in frozen]
+        selected_before = [value.numpy().copy() for value in expected]
+        frozen_state = [value for value in frozen if not value.trainable]
+        selected_state = [value for block in blocks for value in block.non_trainable_variables]
+        state_before = [value.numpy().copy() for value in selected_state]
+        self.assertTrue(frozen_state)
+        self.assertTrue(selected_state)
+        native_layers = wrapper.network._flatten_layers(include_self=True, recursive=True)
+        trainable_flags = [layer.trainable for layer in native_layers]
+        ordinary_optimizer = wrapper.optimizer
+        ordinary_iterations = int(ordinary_optimizer.iterations.numpy())
+        with tf.GradientTape() as tape:
+            features = adapter.features(self.images, training=True)
+            loss = tf.reduce_mean(tf.square(features))
+        gradients = tape.gradient(loss, expected)
+        updates = [(gradient, variable) for gradient, variable in zip(gradients, expected) if gradient is not None]
+        self.assertGreater(float(tf.linalg.global_norm([gradient for gradient, _ in updates])), 0.)
+        tf.keras.optimizers.SGD(0.01).apply_gradients(updates)
+        for old, variable in zip(before, frozen):
+            np.testing.assert_array_equal(old, variable.numpy())
+        self.assertTrue(any(not np.array_equal(old, variable.numpy())
+                            for old, variable in zip(selected_before, expected)))
+        self.assertTrue(any(not np.array_equal(old, variable.numpy())
+                            for old, variable in zip(state_before, selected_state)))
+        self.assertEqual([layer.trainable for layer in native_layers], trainable_flags)
+        self.assertIs(wrapper.optimizer, ordinary_optimizer)
+        self.assertEqual(int(ordinary_optimizer.iterations.numpy()), ordinary_iterations)
+        frozen_state_before = [value.numpy().copy() for value in frozen_state]
+        times = tf.zeros(4, tf.int32)
+        wrapper.network.predict_class((self.images, times, times), training=True)
+        self.assertTrue(any(not np.array_equal(old, variable.numpy())
+                            for old, variable in zip(frozen_state_before, frozen_state)))
+
+    def test_modulation_and_training_block_maps_are_independent(self) -> None:
+        """Encoder gates can supervise classifier updates without modifying other weights."""
+
+        adapter = TMCLDiTAdapter(
+            self.wrapper, modulation_blocks={"encoder": [2]}, trainable_blocks={"classifier": [1]}
+        )
+        adapter.bank.add([0, 1])
+        encoder = self.wrapper.network.layers_dicts[1][self.wrapper.network.VTB]
+        encoder_layers = {id(layer) for layer in encoder._flatten_layers(include_self=True, recursive=True)}
+        self.assertTrue(all(id(layer) in encoder_layers for layer in adapter._layers))
+        self.assertEqual(adapter.modulation_blocks, {"encoder": [2], "classifier": []})
+        self.assertEqual(adapter.trainable_blocks, {"encoder": [], "classifier": [1]})
+        self.assertEqual({site["key"].split("/")[0] for site in adapter.bank.sites}, {"block_0"})
+        before = [value.numpy().copy() for value in self.wrapper.network.variables]
+        selected = adapter.bank.variables_for([1])
+        retained = [value.numpy().copy() for value in adapter.bank.variables_for([0])]
+        with tf.GradientTape(watch_accessed_variables=False) as tape:
+            tape.watch(selected)
+            loss = tf.reduce_mean(tf.square(adapter.features(self.images, tf.ones(4, tf.int32))))
+        gradients = tape.gradient(loss, selected)
+        self.assertTrue(all(value is not None for value in gradients))
+        self.assertGreater(float(tf.linalg.global_norm(gradients)), 0.)
+        tf.keras.optimizers.SGD(0.01).apply_gradients(zip(gradients, selected))
+        for old, variable in zip(before, self.wrapper.network.variables):
+            np.testing.assert_array_equal(old, variable.numpy())
+        for old, variable in zip(retained, adapter.bank.variables_for([0])):
+            np.testing.assert_array_equal(old, variable.numpy())
+        np.testing.assert_array_equal(adapter.readout_features(self.images, 3).numpy(), 
+                                      self.adapter.readout_features(self.images, 3).numpy())
+
+    def test_block_maps_use_native_stage_ids_and_reject_invalid_selections(self) -> None:
+        """Only active transformer stages may be selected, with explicit scope conflicts rejected."""
+
+        cases = [
+            {"backbone_scope": "unknown"}, 
+            {"modulation_blocks": {"noise": [1]}}, 
+            {"modulation_blocks": {"encoder": [0]}}, 
+            {"modulation_blocks": {"encoder": [True]}}, 
+            {"modulation_blocks": {"encoder": [1, 1]}}, 
+            {"trainable_blocks": {"classifier": [2]}}, 
+            {"backbone_scope": "classifier", "modulation_blocks": {"encoder": [1]}}, 
+            {"backbone_scope": "classifier", "trainable_blocks": {"encoder": [1]}}
+        ]
+        for options in cases:
+            with self.subTest(options=options):
+                with self.assertRaises(ValueError):
+                    TMCLDiTAdapter(self.wrapper, **options)
+        wrapper = make_wrapper({"vit_block_ids": [2]})
+        adapter = TMCLDiTAdapter(wrapper, modulation_blocks={"encoder": [2]})
+        self.assertEqual(adapter.modulation_blocks, {"encoder": [2], "classifier": []})
+        with self.assertRaisesRegex(ValueError, "inactive"):
+            TMCLDiTAdapter(wrapper, trainable_blocks={"encoder": [1]})
+        truncated = make_wrapper({"feature_aggregation_ids_dict": {1: [1]}})
+        with self.assertRaisesRegex(ValueError, "inactive"):
+            TMCLDiTAdapter(truncated, modulation_blocks={"encoder": [2]})
+
+    def test_restricted_hooks_restore_after_failure_and_preserve_snapshot_scope(self) -> None:
+        """Temporary training overrides cannot escape failure or cross a saved selection identity."""
+
+        adapter = TMCLDiTAdapter(self.wrapper, backbone_scope="classifier")
+        adapter.bank.add([0, 1])
+        layers = adapter._training_blocks + adapter._layers
+        original = [("call" in vars(layer), layer.call) for layer in layers]
+        with patch.object(self.wrapper.network, "predict_class", side_effect=RuntimeError("scope failure")):
+            with self.assertRaisesRegex(RuntimeError, "scope failure"):
+                adapter.features(self.images, tf.zeros(4, tf.int32), training=True)
+        for layer, (owned, call) in zip(layers, original):
+            self.assertEqual("call" in vars(layer), owned)
+            self.assertEqual(layer.call, call)
+        snapshot = adapter.snapshot()
+        adapter.restore(snapshot)
+        self.assertEqual(snapshot["backbone_scope"], "classifier")
+        self.assertEqual(snapshot["modulation_blocks"], {"encoder": [], "classifier": [1]})
+        bad = deepcopy(snapshot)
+        bad["trainable_blocks"] = {"encoder": [1], "classifier": []}
+        with self.assertRaisesRegex(ValueError, "structure"):
+            adapter.restore(bad)
+        self.assertEqual(adapter.readout_spec(3)["backbone_scope"], "classifier")
+
+    def test_empty_modulation_selection_and_frozen_snapshot_adapter(self) -> None:
+        """MI-disabled maps and frozen SI copies retain their declared structural owners."""
+
+        adapter = TMCLDiTAdapter(self.wrapper, modulation_blocks={}, trainable_blocks={"encoder": [1]})
+        self.assertEqual(adapter.bank.sites, [])
+        self.assertEqual(adapter.modulation_blocks, {"encoder": [], "classifier": []})
+        self.assertEqual(adapter.features(self.images).shape, (4, 8))
+        self.wrapper.network.trainable = False
+        frozen = TMCLDiTAdapter(self.wrapper, backbone_scope="classifier")
+        self.assertEqual(frozen.trainable_blocks, {"encoder": [], "classifier": [1]})
+        self.assertEqual(frozen.backbone_variables, [])
+        self.assertEqual(frozen.features(self.images).shape, (4, 8))
+        self.assertEqual(self.adapter.frozen_backbone_variables, [])
+
 
 # Independent remote test execution is the supported validation entry point.
 if __name__ == "__main__":

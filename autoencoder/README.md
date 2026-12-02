@@ -133,12 +133,9 @@ reconstruction, KL and classification; an all-zero mask gives zero data losses.
 Loss trackers summarize batch objectives using batch size. Keras regularization
 penalties remain independent of the row mask.
 
-VAE HPO evaluates its default `generation_loss` using held-out reconstruction
-`mean_squared_error`, with fixed preprocessing within each study. This keeps
-validation units comparable when training samples MSE versus MAE or different
-KL weights. It is a reconstruction proxy, not a measure of prior-sample quality;
-continual studies select validation continual accuracy. Explicit objective names
-such as `generative_loss` remain available for controlled experiments.
+To compare models trained with different reconstruction losses or KL weights,
+evaluate held-out reconstruction mean squared error with the same preprocessing.
+This metric measures how closely the model reconstructs a given input.
 
 Conditional training records argmax label IDs in `seen_classes`. Calling
 `sample(labels=None)` replays all recorded classes. An explicit empty class

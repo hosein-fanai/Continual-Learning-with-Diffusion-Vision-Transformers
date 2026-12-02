@@ -127,20 +127,36 @@ class LayerModulationBank(tf.Module):
 
 
 class TMCLDiTAdapter:
-    """Expose clean native classifier features with encoder-wide class modulations.
+    """Expose clean native features with all-block or classifier-block modulations.
 
 Images are already in wrapper model coordinates. The feature endpoint is the
 native classifier token pool, before its hidden projection and class output.
 No class label is supplied to the diffusion condition: zero is the native CFG
 null ID. Only the separate modulation bank consumes selected class IDs.
+Explicit block maps use encoder/classifier branches and one-based native stage
+indices. Modulations use the clean feature path; training may select any native
+transformer, including denoising-only encoder stages. A restricted training
+selection leaves the remaining native forward in inference mode without
+changing trainability flags.
 """
 
     def __init__(self, wrapper: object, modulation_init_std: float = 0.02, 
-                 seed: int = 0) -> None:
+                 backbone_scope: str = "all", 
+                 modulation_blocks: dict[str, list[int]] | None = None, 
+                 trainable_blocks: dict[str, list[int]] | None = None, 
+                 network_name: str = "raw", seed: int = 0) -> None:
         """Inspect an already built native DiT and preserve its weight ownership."""
 
+        # Scope selects structural owners, not arbitrary variable-name prefixes.
+        if backbone_scope not in ("all", "classifier"):
+            raise ValueError("TMCL backbone_scope must be all or classifier.")
+        self.backbone_scope = backbone_scope
         self.wrapper = wrapper
-        self.network = wrapper.network
+        # EMA is an explicit weight owner and requires its own live network.
+        if network_name not in ("raw", "ema") or (network_name == "ema" and getattr(wrapper, "ema_network", None) is None):
+            raise ValueError("TMCL network_name must select an available raw or EMA network.")
+        self.network_name = network_name
+        self.network = self.current_network()
         # This route's internal projection contract has only been implemented for DiT.
         if type(self.network) is not DiTClassifier:
             raise TypeError("TMCLDiTAdapter requires the native DiTClassifier.")
@@ -162,6 +178,7 @@ null ID. Only the separate modulation bank consumes selected class IDs.
         sites = []
         blocks = []
         all_blocks = []
+        all_block_specs = []
         self._block_specs = []
         self._encoder_stop = self.network.max_encoder_num
         for branch, stages in (("encoder", self.network.layers_dicts), ("classifier", self.network.clf_layers_dicts)):
@@ -170,6 +187,7 @@ null ID. Only the separate modulation bank consumes selected class IDs.
                 # Every registered transformer must have a recognized structural owner.
                 if block is not None:
                     all_blocks.append(block)
+                    all_block_specs.append({"branch": branch, "stage": stage_index + 1})
                 active = branch == "classifier" or self._encoder_stop < 0 or stage_index < self._encoder_stop
                 # Only blocks actually traversed by clean classification receive gates.
                 if block is not None and active:
@@ -189,7 +207,15 @@ null ID. Only the separate modulation bank consumes selected class IDs.
                 or {id(block) for block in all_blocks} != {id(block) for block in discovered}):
             raise ValueError("TMCL requires distinct native transformer blocks in explicit depth order.")
         self._blocks = blocks
-        for block_index, block in enumerate(blocks):
+        self._all_blocks = all_blocks
+        self._all_block_specs = all_block_specs
+        self._modulation_blocks, self.modulation_blocks = self._select_blocks(modulation_blocks, "modulation_blocks")
+        self._training_blocks, self.trainable_blocks = self._select_blocks(trainable_blocks, "trainable_blocks")
+        self._restricted_training = backbone_scope == "classifier" or trainable_blocks is not None
+        # A missing classifier branch cannot satisfy an inherited classifier-only training scope.
+        if backbone_scope == "classifier" and trainable_blocks is None and not self._training_blocks:
+            raise ValueError("Classifier TMCL scope requires at least one classifier transformer block.")
+        for block_index, block in enumerate(self._modulation_blocks):
             for attention_name in ("mha", "mha2"):
                 attention = getattr(block, attention_name, None)
                 # Decoder blocks have a second attention branch; plain blocks do not.
@@ -208,8 +234,8 @@ null ID. Only the separate modulation bank consumes selected class IDs.
                 if isinstance(layer, tf.keras.layers.Dense):
                     self._layers.append(layer)
                     sites.append({"key": f"block_{block_index}/mlp_{layer_index}", "shape": [layer.units]})
-        # An empty injection map would silently revert to an unrelated feature-only method.
-        if not sites:
+        # An absent default route differs from an explicit empty MI-disabled selection.
+        if not sites and modulation_blocks is None:
             raise ValueError("TMCL requires at least one native attention/MLP block.")
         self.bank = LayerModulationBank(sites, init_std=modulation_init_std, seed=seed)
         excluded = []
@@ -229,12 +255,110 @@ null ID. Only the separate modulation bank consumes selected class IDs.
         excluded_ids = {id(variable) for variable in excluded}
         self._backbone_variables = [variable for variable in self.network.trainable_variables
                                     if id(variable) not in excluded_ids]
+        self._frozen_backbone_variables = []
+        # Selected blocks own both their trainable tensors and local normalization/RNG state.
+        if self._restricted_training:
+            owned_ids = {id(variable) for block in self._training_blocks for variable in block.variables}
+            self._backbone_variables = [variable for variable in self.network.trainable_variables
+                                        if id(variable) in owned_ids]
+            self._frozen_backbone_variables = [variable for variable in self.network.variables
+                                               if id(variable) not in owned_ids]
+
+    def _select_blocks(self, selection: dict[str, list[int]] | None, option: str
+                       ) -> tuple[list[VisionTransformerBlock], dict[str, list[int]]]:
+        """Resolve modulation sites on the feature path or training owners on the full network."""
+
+        # Noise-only stages are valid training owners but cannot provide feature-path modulations.
+        blocks = self._all_blocks if option == "trainable_blocks" else self._blocks
+        specs = self._all_block_specs if option == "trainable_blocks" else self._block_specs
+        available = {branch: {spec["stage"] for spec in specs if spec["branch"] == branch}
+                     for branch in ("encoder", "classifier")}
+        # Omitted mappings inherit the declared broad or classifier-only scope.
+        if selection is None:
+            selection = {branch: sorted(stages) for branch, stages in available.items()
+                         if self.backbone_scope == "all" or branch == "classifier"}
+        # Explicit maps identify only these two structural branches.
+        if not isinstance(selection, dict) or set(selection) - set(available):
+            raise ValueError(f"{option} must map encoder/classifier branches to stage lists.")
+        for branch, stages in selection.items():
+            # Exact indices cannot alias through booleans, rounding, duplicates or inactive depths.
+            if (not isinstance(stages, list) or any(type(stage) is not int for stage in stages)
+                    or len(stages) != len(set(stages)) or not set(stages).issubset(available[branch])):
+                raise ValueError(f"{option} contains duplicate, unknown or inactive {branch} transformer stages.")
+            # Classifier scope is an explicit exclusion of every shared encoder block.
+            if self.backbone_scope == "classifier" and branch == "encoder" and stages:
+                raise ValueError(f"{option} cannot select encoder blocks with classifier backbone_scope.")
+        selected = [(block, spec) for block, spec in zip(blocks, specs)
+                    if spec["stage"] in selection.get(spec["branch"], [])]
+        canonical = {branch: [spec["stage"] for _, spec in selected if spec["branch"] == branch]
+                     for branch in ("encoder", "classifier")}
+        return [block for block, _ in selected], canonical
 
     @property
     def backbone_variables(self) -> list[tf.Variable]:
         """Return eligible native feedforward variables, without gates or class heads."""
 
         return list(self._backbone_variables)
+
+    def current_network(self) -> tf.keras.Model:
+        """Resolve the live selected branch, including a replacement installed by native growth."""
+
+        return self.wrapper.network if self.network_name == "raw" else self.wrapper.ema_network
+
+    def rebind_after_growth(self) -> tuple[TMCLDiTAdapter, dict[int, tf.Variable]]:
+        """Bind native hooks to a grown vocabulary and match the original parameter owners."""
+
+        updated = self.current_network()
+        old_config = self.network.get_config()
+        new_config = updated.get_config()
+        # Replacing classifier depth or feature geometry cannot reuse a learned modulation layout.
+        if (type(updated) is not type(self.network) or not updated.dynamic_num_classes
+                or updated.num_classes <= self.network.num_classes
+                or {k: v for k, v in old_config.items() if k != "num_classes"}
+                != {k: v for k, v in new_config.items() if k != "num_classes"}):
+            raise ValueError("TMCL can rebind only the same DiT architecture after vocabulary growth.")
+        candidate = TMCLDiTAdapter(
+            self.wrapper, modulation_init_std=self.bank.init_std, backbone_scope=self.backbone_scope, 
+            modulation_blocks=self.modulation_blocks, 
+            trainable_blocks=self.trainable_blocks if self._restricted_training else None, 
+            network_name=self.network_name, seed=self.bank.seed
+        )
+        # Retained gate coordinates must refer to the same projections in the new native graph.
+        if candidate.bank.sites != self.bank.sites:
+            raise ValueError("Class growth changed the TMCL modulation coordinates.")
+        candidate.bank = self.bank
+        # Native class growth copies weights by top-level layer name and local variable order.
+        original_layers = {layer.name: layer for layer in self.network.layers}
+        source_variables = {}
+        for layer in updated.layers:
+            originals = original_layers[layer.name].trainable_variables
+            for source, target in zip(originals, layer.trainable_variables, strict=True):
+                source_variables[id(target)] = source
+        return candidate, source_variables
+
+    @property
+    def denoiser_head_variables(self) -> list[tf.Variable]:
+        """Return native unpatchifier parameters separately from representation ownership."""
+
+        head = self.network.unpatchifier
+        return [] if head is None else list(head.trainable_variables)
+
+    @property
+    def frozen_backbone_variables(self) -> list[tf.Variable]:
+        """Return outside-block variables for a restricted selection, or none for broad training."""
+
+        return list(self._frozen_backbone_variables)
+
+    def _training_hook(self, original: Callable, training: bool) -> Callable:
+        """Keep selected-block training behavior inside an otherwise inference-only forward."""
+
+        def call(inputs: object, **kwargs: object) -> object:
+            """Override only the selected block's mode without changing any layer flags."""
+
+            kwargs.pop("training", None)
+            return original(inputs, training=training, **kwargs)
+
+        return call
 
     def _hook(self, original: Callable, activation: Callable | None, 
               site_index: int, class_ids: tf.Tensor) -> Callable:
@@ -249,7 +373,7 @@ null ID. Only the separate modulation bank consumes selected class IDs.
         return call
 
     @contextmanager
-    def modulated(self, class_ids: tf.Tensor | None) -> Iterator[None]:
+    def modulated(self, class_ids: tf.Tensor | None, training: bool = False) -> Iterator[None]:
         """Own an eager forward exclusively and restore hooks even after exceptions."""
 
         # Python method hooks cannot safely survive tracing or overlap on one network.
@@ -260,7 +384,13 @@ null ID. Only the separate modulation bank consumes selected class IDs.
             raise RuntimeError("Concurrent or nested TMCL adapter calls are unsupported.")
         restored = []
         try:
-            # Unmodulated calls use the exact native methods without temporary replacements.
+            # Only selected blocks may re-enter training inside the frozen shared forward.
+            if self._restricted_training:
+                for block in self._training_blocks:
+                    original = block.call
+                    restored.append((block, "call" in vars(block), original, None))
+                    object.__setattr__(block, "call", self._training_hook(original, training))
+            # Affine modulation hooks are independent of the blocks allowed to learn.
             if class_ids is not None:
                 for index, layer in enumerate(self._layers):
                     own_call = "call" in vars(layer)
@@ -289,13 +419,14 @@ null ID. Only the separate modulation bank consumes selected class IDs.
                  training: bool = False) -> tf.Tensor:
         """Return native pooled clean features with optional per-row class modulation."""
 
-        with self.modulated(class_ids):
+        with self.modulated(class_ids, training=training):
             times = tf.zeros(tf.shape(images)[:1], dtype=tf.int32)
+            native_training = False if self._restricted_training else training
             outputs = self.network.predict_class(
                 (images, times, tf.zeros_like(times)), 
-                max_encoder_num=None, full_return=True, training=training
+                max_encoder_num=None, full_return=True, training=native_training
             )
-            features = self.network.classifier_feature_extractor(outputs[2][-1], training=training)
+            features = self.network.classifier_feature_extractor(outputs[2][-1], training=native_training)
             return tf.cast(features, tf.float32)
 
     def readout_spec(self, last_layers: int = 4) -> dict[str, object]:
@@ -332,6 +463,9 @@ null ID. Only the separate modulation bank consumes selected class IDs.
                     raise ValueError("TMCL readout cannot use a connector that skips or merges feature ancestors.")
         selected = deepcopy(self._block_specs[-last_layers:])
         return {"endpoint": "native_dit_block_outputs", "last_layers": last_layers, 
+                "backbone_scope": self.backbone_scope, 
+                "modulation_blocks": deepcopy(self.modulation_blocks), 
+                "trainable_blocks": deepcopy(self.trainable_blocks), 
                 "layer_order": "encoder_then_classifier", "layers": selected, 
                 "width": sum(item["width"] for item in selected), 
                 "extra_normalization": None, "modulated": False, "training": False}
@@ -397,7 +531,9 @@ null ID. Only the separate modulation bank consumes selected class IDs.
     def snapshot(self) -> dict[str, object]:
         """Copy complete native network and gate values without optimizer/RNG claims."""
 
-        return {"network_config": self.network.get_config(), 
+        return {"network_config": self.network.get_config(), "network_name": self.network_name, "backbone_scope": self.backbone_scope, 
+                "modulation_blocks": deepcopy(self.modulation_blocks), 
+                "trainable_blocks": deepcopy(self.trainable_blocks), "restricted_training": self._restricted_training, 
                 "network": [value.copy() for value in self.network.get_weights()], 
                 "bank": self.bank.snapshot()}
 
@@ -406,7 +542,11 @@ null ID. Only the separate modulation bank consumes selected class IDs.
 
         current = self.network.get_weights()
         # This numeric helper cannot authorize architecture changes or class expansion.
-        if (state.get("network_config") != self.network.get_config()
+        if (state.get("network_config") != self.network.get_config() or state.get("network_name", "raw") != self.network_name
+                or state.get("backbone_scope", "all") != self.backbone_scope
+                or state.get("modulation_blocks", self.modulation_blocks) != self.modulation_blocks
+                or state.get("trainable_blocks", self.trainable_blocks) != self.trainable_blocks
+                or state.get("restricted_training", False) != self._restricted_training
                 or len(state.get("network", [])) != len(current)
                 or any(np.asarray(left).shape != right.shape or np.asarray(left).dtype != right.dtype
                        or not np.isfinite(left).all() for left, right in zip(state["network"], current))):

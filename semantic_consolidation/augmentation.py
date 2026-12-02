@@ -32,6 +32,13 @@ Bicubic resize aligns corners as Kornia does. RNG and interpolation/HSV
 rounding differ between backends. Bicubic overshoots are retained unless a
 subsequent color operation clips them; the output range is therefore nominal.
 No dataset-specific normalization is added to the project's existing scaling.
+
+Native MNIST (28 by 28, one channel) uses a separate adaptation: independent
+integer translations of at most two pixels along each axis, with black pixel
+padding. The optional ``translate_rotate`` policy additionally rotates by at
+most ten degrees using bilinear interpolation and black padding. Acquisition
+and consolidation use the selected digit policy; neither applies reflections,
+resized crops or intensity transforms.
 """
 
 from __future__ import annotations
@@ -132,11 +139,27 @@ def _uniform(stream: int, seed: tf.Tensor, shape: object = ()) -> tf.Tensor:
     return tf.random.stateless_uniform(shape, _fold(stream=stream, seed=seed), dtype=tf.float32)
 
 
+def native_image_shape(network: object) -> tuple[int, int, int]:
+    """Resolve supported NHWC geometry from the actual native network contract."""
+
+    # Native DiT stores its square geometry explicitly; small adapter fixtures expose input_shape.
+    if hasattr(network, "image_size") and hasattr(network, "channels"):
+        shape = (int(network.image_size), int(network.image_size), int(network.channels))
+    # An explicit built input shape supports structural phase fixtures without inferring from data.
+    else:
+        shape = tuple(network.input_shape[1:])
+    # The grayscale adaptation is deliberately limited to native MNIST geometry.
+    if (len(shape) != 3 or any(value is None or int(value) < 1 for value in shape)
+            or (shape[-1] != 3 and shape != (28, 28, 1))):
+        raise ValueError("TMCL supports native NHWC RGB or MNIST (28, 28, 1) geometry.")
+    return tuple(int(value) for value in shape)
+
+
 def _images(images: tf.Tensor) -> tf.Tensor:
-    """Check model-scale RGB images before converting them to pixel space.
+    """Check model-scale RGB or native MNIST images before pixel conversion.
 
     Args:
-        images (tf.Tensor): Numeric NHWC tensor [N,H,W,3] in [-1,1], with positive dimensions.
+        images (tf.Tensor): Numeric NHWC RGB or [N,28,28,1] tensor in [-1,1].
 
     Returns:
         tf.Tensor: Float32 NHWC images with identical geometry and values after casting.
@@ -150,7 +173,12 @@ def _images(images: tf.Tensor) -> tf.Tensor:
 
     images = tf.cast(tf.convert_to_tensor(images), tf.float32)
     tf.debugging.assert_rank(images, 4, message="augmentation requires NHWC images")
-    tf.debugging.assert_equal(tf.shape(images)[-1], 3, message="TMCL requires RGB images")
+    # Channel identity selects the RGB policy or the conservative native-MNIST adaptation.
+    if images.shape[-1] == 1:
+        tf.debugging.assert_equal(tf.shape(images)[1:], [28, 28, 1], message="MNIST requires native 28x28 grayscale geometry")
+    # Unknown or unsupported channels cannot safely select an augmentation policy.
+    elif images.shape[-1] != 3:
+        raise ValueError("TMCL requires statically known RGB or native MNIST channels")
     tf.debugging.assert_positive(tf.shape(images)[:3], message="image dimensions must be positive")
     tf.debugging.assert_all_finite(images, "augmentation images must be finite")
     tf.debugging.assert_greater_equal(images, -1., message="expected model inputs in [-1, 1]")
@@ -563,42 +591,101 @@ def _consolidation_view(
     return images
 
 
-def acquisition_augmentation(images: tf.Tensor, seed: int | tf.Tensor) -> tf.Tensor:
-    """Apply independent horizontal flips to clean acquisition images.
+def _mnist_translation(pixels: tf.Tensor, seed: tf.Tensor) -> tf.Tensor:
+    """Translate each MNIST image by integer offsets in [-2,2], padding with black."""
 
-    Each row is flipped with probability 0.5 using a stateless stream derived
+    offsets = tf.random.stateless_uniform(
+        (tf.shape(pixels)[0], 2), seed, minval=0, maxval=5, dtype=tf.int32
+    )
+    padded = tf.pad(pixels, [[0, 0], [2, 2], [2, 2], [0, 0]])
+
+    def crop(row: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
+        """Extract the native-sized translated window without interpolation or reflection."""
+
+        image, offset = row
+        return tf.slice(image, [offset[0], offset[1], 0], [28, 28, 1])
+
+    return tf.map_fn(crop, (padded, offsets), fn_output_signature=tf.TensorSpec((28, 28, 1), tf.float32))
+
+
+def _mnist_view(pixels: tf.Tensor, policy: str, seed: tf.Tensor) -> tf.Tensor:
+    """Apply the selected digit policy without introducing mirrors or aggressive crops."""
+
+    # Named policies prevent silently interpreting unsupported augmentation recipes.
+    if policy not in ("translate", "translate_rotate"):
+        raise ValueError("mnist_augmentation must be translate or translate_rotate.")
+    translated = _mnist_translation(pixels, seed=seed)
+    # The default retains exact integer-translated pixel values without interpolation.
+    if policy == "translate":
+        return translated
+    angle = (_uniform(stream=1000, shape=tuple([tf.shape(pixels)[0]]), seed=seed) * 2. - 1.) * (3.141592653589793 / 18.)
+    cosine, sine = tf.cos(angle), tf.sin(angle)
+    zero = tf.zeros_like(angle)
+    center = 13.5
+    transforms = tf.stack((
+        cosine, -sine, center * (1. - cosine + sine), 
+        sine, cosine, center * (1. - cosine - sine), zero, zero
+    ), axis=1)
+    return tf.raw_ops.ImageProjectiveTransformV3(
+        images=translated, transforms=transforms, output_shape=[28, 28], 
+        interpolation="BILINEAR", fill_mode="CONSTANT", fill_value=0.
+    )
+
+
+def acquisition_augmentation(images: tf.Tensor, seed: int | tf.Tensor, wrapper: object | None = None, 
+                             mnist_augmentation: str = "translate") -> tf.Tensor:
+    """Apply RGB flips or conservative native-MNIST translations for acquisition.
+
+    Each RGB row is flipped with probability 0.5 using a stateless stream derived
     from the explicit seed. Inputs are checked and cast to float32 first;
     the same images and seed reproduce the same result without advancing
     global RNG state. Geometry and pixel values are preserved apart from
-    horizontal reversal; the input already uses model coordinates.
+    horizontal reversal; the input already uses model coordinates. Native MNIST
+    instead uses the selected black-padded translation/rotation policy.
 
     Args:
-        images (tf.Tensor): Numeric clean RGB images [N,H,W,3] in [-1,1].
+        images (tf.Tensor): Numeric clean RGB [N,H,W,3] or MNIST [N,28,28,1] in [-1,1].
             All dimensions must be positive and all values finite. Non-float32
             numeric inputs are converted to float32 before validation.
         seed (int | tf.Tensor): Explicit integer scalar or integer tensor [2].
             A scalar becomes an int64 seed pair with a zero second word.
             Derive this required seed from the phase and optimizer step for
             reproducible training and recovery.
+        wrapper (object | None): Required for MNIST to convert black padding
+            through the configured standardize or min-max model coordinates.
+            RGB acquisition preserves its original wrapper-independent flips.
+        mnist_augmentation (str): translate by at most two pixels, optionally
+            followed by rotation up to ten degrees when translate_rotate is selected.
 
     Returns:
-        tf.Tensor: Float32 images [N,H,W,3]. Geometry and input pixel values
-        after casting are preserved; selected rows reverse only the width axis.
+        tf.Tensor: Images with the input geometry and declared model coordinates.
+        RGB flips preserve pixels exactly after float32 casting; MNIST preserves
+        native geometry with possible boundary clipping and rotation interpolation.
 
     Raises:
         TypeError: If images or seed cannot be converted to TensorFlow tensors.
         ValueError: If the seed is not integer scalar/[2], or a statically known
             image rank cannot represent NHWC images.
         tf.errors.InvalidArgumentError: If the images have an empty dimension,
-            non-RGB channels, nonfinite values, or values outside [-1,1].
+            unsupported geometry, nonfinite values, or values outside [-1,1].
     """
 
-    return _flip(_images(images), _fold(stream=100, seed=_seed_pair(seed)))
+    images = _images(images)
+    stream = _fold(stream=100, seed=_seed_pair(seed))
+    # Digit identity must not be changed by the RGB reflection policy.
+    if images.shape[-1] == 1:
+        # Correct black padding depends on the wrapper's declared model coordinates.
+        if wrapper is None:
+            raise ValueError("MNIST acquisition requires the wrapper's pixel-coordinate conversions.")
+        pixels = wrapper.preprocess(wrapper.postprocess(images), preprocess_type="min-max")
+        translated = _mnist_view(pixels, policy=mnist_augmentation, seed=stream)
+        return wrapper.preprocess(wrapper.postprocess(translated, preprocess_type="min-max"))
+    return _flip(images, stream)
 
 
 def consolidation_views(
     images: tf.Tensor, wrapper: object, seed: int | tf.Tensor, num_views: int = 4, 
-    image_size: int | None = 32
+    image_size: int | None = 32, mnist_augmentation: str = "translate"
 ) -> tuple[tf.Tensor, ...]:
     """Generate independent TMCL views from clean current-session images.
 
@@ -616,9 +703,12 @@ def consolidation_views(
     dataset normalizer is applied here. Internal resizing/color operations use
     float32; the final wrapper conversion determines the returned dtype.
     Random streams are stateless and do not change the global RNG.
+    Native MNIST instead uses black-padded integer translations up to two pixels
+    per axis, optionally followed by rotation up to ten degrees. Pass
+    image_size=None or 28 to retain its required 28x28 geometry.
 
     Args:
-        images (tf.Tensor): Numeric clean RGB images [N,H,W,3] in the wrapper's
+        images (tf.Tensor): Numeric clean RGB [N,H,W,3] or MNIST [N,28,28,1] in the wrapper's
             configured model coordinates. This helper first casts to float32
             and requires finite values in [-1,1] and positive dimensions.
             The standardize setting therefore expects [-1,1], while min-max
@@ -636,9 +726,11 @@ def consolidation_views(
         image_size (int | None): Positive square output side length, excluding
             booleans. Defaults to 32. None preserves the statically known input
             height and width, including nonsquare geometry.
+        mnist_augmentation (str): translate (default) or translate_rotate; this
+            digit-only policy leaves RGB augmentation streams unchanged.
 
     Returns:
-        tuple[tf.Tensor, ...]: num_views NHWC tensors [N,out_h,out_w,3], in
+        tuple[tf.Tensor, ...]: num_views NHWC tensors with the input channel count, in
         wrapper.dtype_policy.variable_dtype and its configured model
         coordinates. Position zero is view one. The nominal range is [-1,1]
         for standardize or [0,1] for min-max; bicubic overshoots can remain
@@ -652,7 +744,7 @@ def consolidation_views(
             is statically incompatible; image_size=None has unknown spatial
             dimensions; or the wrapper rejects its configured preprocessing mode.
         tf.errors.InvalidArgumentError: If images are not finite, nonempty
-            RGB NHWC tensors in [-1,1], or a dynamic crop/resize shape is invalid.
+            supported NHWC tensors in [-1,1], or a dynamic crop/resize shape is invalid.
     """
 
     # View counts must be explicit positive integers, excluding booleans.
@@ -673,6 +765,14 @@ def consolidation_views(
         size = (int(image_size), int(image_size))
     seed = _fold(stream=200, seed=_seed_pair(seed))
     pixels = wrapper.preprocess(wrapper.postprocess(images), preprocess_type="min-max")
+    # Native grayscale views keep their geometry and avoid all RGB intensity/reflection transforms.
+    if images.shape[-1] == 1:
+        # Resizing digits would silently turn this declared native-MNIST policy into another recipe.
+        if size != (28, 28):
+            raise ValueError("MNIST consolidation requires image_size=None or 28.")
+        return tuple(wrapper.preprocess(wrapper.postprocess(
+            _mnist_view(pixels, policy=mnist_augmentation, seed=_fold(stream=index, seed=seed)), preprocess_type="min-max"
+        )) for index in range(int(num_views)))
     return tuple(
         wrapper.preprocess(wrapper.postprocess(
             _consolidation_view(pixels, view_index=index, size=size, seed=_fold(stream=index, seed=seed)), 

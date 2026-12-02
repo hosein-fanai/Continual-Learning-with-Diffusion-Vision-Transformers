@@ -394,7 +394,8 @@ class TrainReportingTests(unittest.TestCase):
             True, 
             7, 
             2.5, 
-            19
+            19, 
+            verbose=True
         )
 
     def test_continual_report_all_nan_means_are_warning_free(self) -> None:
@@ -471,6 +472,8 @@ class TrainReportingTests(unittest.TestCase):
         self.assertTrue(model.calls[0]["return_x0s"])
         self.assertEqual(model.calls[0]["steps"], 5)
         self.assertEqual(model.calls[0]["scale"], 1.5)
+        self.assertFalse(model.calls[0]["verbose"])
+        self.assertFalse(create_gif.call_args.kwargs["verbose"])
         gif_path = Path(create_gif.call_args.args[0])
         self.assertEqual(gif_path.parent, Path(temporary))
         self.assertIn("steps-5_scale-1.5", gif_path.name)

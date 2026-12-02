@@ -1,9 +1,5 @@
 # Training configurations
 
-For self-contained recipes covering generation, classifiers, continual replay,
-independent teacher roles, and selectable hybrid/standalone TMCL, see
-[Experiments from one YAML file](EXPERIMENTS.md).
-
 [`default.yaml`](default.yaml) in this directory is a current, CLI-loadable example whose mappings provide
 keyword overrides for the dataclasses in
 `common.config`. `load_config(path)` converts nested mappings into a `Config`
@@ -41,10 +37,8 @@ The top-level sections are:
 - `reporting`: history plots/CSV, final sample controls, and train/validation
   evaluation switches, including optional raw/EMA ensemble accuracy.
 - `semantic_consolidation`: optional TMCL phases, with `enabled: false` and
-  `method: hybrid` defaults. The alternative method is `standalone`; see the
-  [experiment guide](EXPERIMENTS.md#optional-semantic-consolidation).
-- `hpo`: resolved trial metadata and selected accuracy feedback signal,
-  normally written by `common.hpo.hpo`.
+  `method: hybrid` defaults. See the [TMCL training schedules](../../semantic_consolidation/README.md#continual-dit-clf-schedules)
+  for `hybrid`, `hybrid_v2` and `standalone`.
 
 ```python
 from common.config import Config, load_config, save_config
@@ -259,17 +253,6 @@ classifier/distillation accuracies, and include final validation and test CL
 summaries. When `continually_learn.use_ensemble_accuracy: true`, the ensemble
 matrix is used for all derived continual metrics.
 
-`run_hpo` accepts the same seed, dtype, deterministic-kernel, schedule,
-distillation snapshot, and ensemble controls as arguments. For continual HPO,
-`objective_metrics` names one metric or an ordered metric list from
-`validation_continual_metrics`; `objective_directions` supplies matching
-`minimize`/`maximize` directions (or directions are inferred). The default is
-to maximize `final_average_accuracy`. Pass the existing study directory to
-`resume_from` to validate and restore its study specification, SQLite/TPE
-state, and per-trial committed task checkpoints. HPO always enables CSV and
-TensorBoard reporting; continual trials retain the task/class/phase metric
-namespaces described above.
-
 Nested model dataclasses expose `kwargs() -> dict[str, Any]`; those dictionaries
 are forwarded to the corresponding transformer or wrapper constructor. Use the
 constructor docstrings as the authoritative valid-value reference.
@@ -294,10 +277,7 @@ Older saved classifier configs with `null` inheritance placeholders need
 `set_nones: true` to retain their previous behavior.
 
 The YAML files under `old/` record experiments from earlier API revisions and
-contain legacy key names. They are archival records, not CLI examples or HPO
-bases. New studies generate current YAML files below
-`files/results/hpo/<task>/<model>/<dataset>/configs/` and reload every one before
-training.
+contain legacy key names.
 
 The YAML examples are experiment inputs, not an additional default layer:
 `load_config(None)` uses only dataclass defaults. For new files, prefer the

@@ -1,4 +1,4 @@
-"""Share wrapper selectors and topology-aware copying for diffusion networks.
+"""Shared branch selectors, weight copying and backbone validation for diffusion wrappers.
 
 Wrappers own schedules, noising, losses, Keras training steps, EMA snapshots,
 and sampling; compatible transformer, convolutional, and composite networks
@@ -186,3 +186,15 @@ def copy_network_weights_by_layer(
             f"{len(copied_target_ids & target_weight_ids)}/"
             f"{len(target_weight_ids)})."
         )
+
+
+def validate_barlow_backbone(wrapper: object) -> None:
+    """Require the native RGB DiT classifier endpoint and reversible pixel scaling."""
+
+    from diffusion.models.transformer.di_t_classifier import DiTClassifier
+
+
+    # Native pooling and RGB augmentations require this explicit supported feature contract.
+    if not isinstance(wrapper.network, DiTClassifier) or wrapper.network.channels != 3 \
+    or not wrapper.network.use_cfg or wrapper.preprocess_type not in ("standardize", "min-max"):
+        raise ValueError("Feature Barlow requires an RGB DiT classifier with CFG and standardize/min-max preprocessing.")
