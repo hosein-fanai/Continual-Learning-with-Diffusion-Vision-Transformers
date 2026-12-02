@@ -19,7 +19,7 @@ from common.config import Config, load_config, save_config
 from common.learner import continually_learn
 from common.recovery import _model_weight_descriptor, fingerprint_state, load_task_checkpoint
 from common.tests.test_config_experiments_continual import _pixels, _set_roles, _tiny_config
-from common.train import main, train_model
+from common.trainer import main, train_model
 from semantic_consolidation import tmcl_evaluation
 from semantic_consolidation.experiment_config import TMCLExperimentConfig
 from semantic_consolidation.tmcl import TMCLTrainer
@@ -162,9 +162,9 @@ class SemanticExperimentConfigTests(unittest.TestCase):
 
                     with ExitStack() as stack:
                         stack.enter_context(patch("tensorflow.keras.datasets.cifar10.load_data", side_effect=_pixels))
-                        stack.enter_context(patch("common.train.get_datasets", 
+                        stack.enter_context(patch("common.trainer.get_datasets", 
                                                   side_effect=AssertionError("Standalone entered ordinary datasets")))
-                        stack.enter_context(patch("common.train.train_model", 
+                        stack.enter_context(patch("common.trainer.train_model", 
                                                   side_effect=AssertionError("Standalone entered ordinary fitting")))
                         probe_fit = stack.enter_context(patch.object(tmcl_evaluation, "train_model", side_effect=fit_probe))
                         console = stack.enter_context(redirect_stdout(io.StringIO()))

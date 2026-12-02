@@ -17,7 +17,7 @@ from common.argument_saver import ArgumentSaver
 from common.config import resolve_continual_schedule
 from common.continual_reporting import continual_metrics
 from common.learner import _remap_continual_labels
-from common.model import copy_model
+from common.model_builder import copy_model
 from common.recovery import (
     _array_recovery_descriptor, 
     _decode_json, 

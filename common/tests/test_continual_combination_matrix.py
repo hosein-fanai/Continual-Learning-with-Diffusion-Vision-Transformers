@@ -27,7 +27,7 @@ from common.learner import (
 )
 from common.runtime import configure_runtime
 from common.current_task_teacher import make_current_task_teacher
-from common.train import train_model
+from common.trainer import train_model
 from diffusion import (
     DiTClassifier, DiTDecoder, DiTEncoderDecoder, DiTEncoderDecoderClassifier, 
     DiffusionClassifier, DiffusionClassifierV2, DiffusionModel, 
@@ -194,7 +194,7 @@ class ContinualCombinationMatrixTests(unittest.TestCase):
             """Assert finite raw cohorts and frozen teacher ownership around actual fit.
 
             Args:
-                *args (object): common.train.train_model arguments: config, model,
+                *args (object): common.trainer.train_model arguments: config, model,
                     and finite raw batched tf.data.Dataset precede other values.
                 **kwargs (object): Unchanged phase fit controls and validation data.
 
@@ -289,7 +289,7 @@ class ContinualCombinationMatrixTests(unittest.TestCase):
                 options.update(tuned_model_path=str(template), compile_args={
                     "optimizer": tf.keras.optimizers.SGD(.01), 
                     "loss": "sparse_categorical_crossentropy", "metrics": ["accuracy"]})
-            with patch("common.train.train_model", side_effect=inspect_fit):
+            with patch("common.trainer.train_model", side_effect=inspect_fit):
                 result = _run_continual_tasks(**options)
         primary = result["generative_model"]
         self.assertEqual(primary.network.num_classes, 4)
@@ -521,7 +521,7 @@ class ContinualCombinationMatrixTests(unittest.TestCase):
                     fitted.append(width)
                     return train_model(*args, **kwargs)
 
-                with patch("common.train.train_model", side_effect=inspect):
+                with patch("common.trainer.train_model", side_effect=inspect):
                     result = _run_continual_tasks(
                         class_num=4, task_groups=[[2, 0], [3], [1]], load_dataset_fn=image_cohorts, 
                         load_dataset_fn_kwargs={"preprocess": None}, 

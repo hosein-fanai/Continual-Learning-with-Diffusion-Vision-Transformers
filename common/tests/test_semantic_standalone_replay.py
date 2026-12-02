@@ -24,7 +24,7 @@ import tensorflow as tf
 from common.config import Config
 from common.recovery import fingerprint_state, load_task_checkpoint
 from common.tests.test_config_experiments_semantic import _checkpoint_tensors, _pixels, _semantic_config
-from common.train import main
+from common.trainer import main
 from semantic_consolidation.tmcl import TMCLTrainer
 
 

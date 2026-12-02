@@ -26,9 +26,9 @@ from common.callbacks.decoder_accuracy import DecoderAccuracy
 from autoencoder.variational_autoencoder import VariationalAutoencoder
 from common.config import Config
 from common.dataloader import preprocess_dataset
-from common.model import get_model
+from common.model_builder import get_model
 from common.runtime import configure_runtime, derive_seed
-from common.train import report
+from common.trainer import report
 from common.utils import (
     load_feature_split_metadata, 
     save_feature_split_metadata, 
@@ -316,7 +316,7 @@ class SeedPropagationTests(TestCase):
             vae, 
             "sample", 
             return_value=generated
-        ) as generate, mock.patch("common.train.plot_images"):
+        ) as generate, mock.patch("common.trainer.plot_images"):
             report(
                 history={"loss": [1.0]}, 
                 model=vae, 

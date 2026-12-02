@@ -15,7 +15,7 @@ from unittest.mock import patch
 import numpy as np
 import tensorflow as tf
 
-from common.model import validate_progressive_classifier_growth
+from common.model_builder import validate_progressive_classifier_growth
 from diffusion import DiTClassifier, DiTEncoderDecoderClassifier, DiffusionTransformer
 from diffusion.layers.convolution.variational_reshaper import VariationalReshaper
 

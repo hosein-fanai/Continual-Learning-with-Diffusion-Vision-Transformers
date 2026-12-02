@@ -32,7 +32,7 @@ training and continual-learning settings. Run your YAML file with
 
 ```python
 from common.config import load_config
-from common.train import main
+from common.trainer import main
 
 
 config = load_config("files/configs/default.yaml")
@@ -47,8 +47,8 @@ The same pipeline can be called one stage at a time:
 
 ```python
 from common.dataloader import get_datasets
-from common.model import get_model
-from common.train import train_model, report
+from common.model_builder import get_model
+from common.trainer import train_model, report
 
 
 trainset, valset = get_datasets(config)
@@ -59,11 +59,11 @@ evaluations = report(config, history, model, trainset, valset)
 
 | Goal | API | Main result |
 | --- | --- | --- |
-| Complete experiment | `common.train.main` | Model, history, evaluations, result path |
+| Complete experiment | `common.trainer.main` | Model, history, evaluations, result path |
 | Prepare inputs | `common.dataloader.get_datasets` | Train and validation datasets |
-| Construct a model | `common.model.get_model` | Compiled model or continual bundle |
-| Fit a model | `common.train.train_model` | Plain metric-history mapping |
-| Evaluate/save reports | `common.train.report` | Evaluation mapping |
+| Construct a model | `common.model_builder.get_model` | Compiled model or continual bundle |
+| Fit a model | `common.trainer.train_model` | Plain metric-history mapping |
+| Evaluate/save reports | `common.trainer.report` | Evaluation mapping |
 | Continual learning | `common.learner.continually_learn` | Task accuracies or details |
 
 Config mode and direct-keyword mode remain supported. Config mode is preferred
@@ -161,7 +161,7 @@ and image dimensions are applied automatically. A continual config returns:
 The legacy classifier form remains available:
 
 ```python
-from common.model import get_model
+from common.model_builder import get_model
 
 
 classifier = get_model(10, model_type="CNN")
@@ -294,7 +294,7 @@ the existing student network and compile settings, and construct the teacher
 with the model factory:
 
 ```python
-from common.model import get_model
+from common.model_builder import get_model
 from diffusion.models.wrapper.diffusion_classifier import DiffusionClassifier
 
 
@@ -411,7 +411,7 @@ grown classifier head, and `get_teacher_model(name)` returns its training owner.
 The default selector remains `"previous"` for existing single-teacher calls.
 `get_teacher_names()` returns `("previous", "current", "noise")` on the base
 wrapper and additionally includes `"classifier"` on classifier wrappers.
-`common.model.get_model`, `common.train.main`, and `continually_learn` accept both
+`common.model_builder.get_model`, `common.trainer.main`, and `continually_learn` accept both
 specialist objects as runtime arguments, outside configuration YAML.
 
 Continual learning detects supplied specialists directly; leave

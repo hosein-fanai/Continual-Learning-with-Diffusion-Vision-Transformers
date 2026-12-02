@@ -15,7 +15,7 @@ from unittest.mock import patch
 import numpy as np
 import tensorflow as tf
 
-from common.model import _PRETRAINED_CONV_BASES, get_model
+from common.model_builder import _PRETRAINED_CONV_BASES, get_model
 from common.runtime import configure_runtime
 
 

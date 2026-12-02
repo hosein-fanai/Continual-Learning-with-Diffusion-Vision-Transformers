@@ -199,7 +199,7 @@ def load_specialist_teacher_descriptors(
 
     import tensorflow as tf
 
-    from common.model import get_model
+    from common.model_builder import get_model
     from common.runtime import configure_runtime, derive_seed
 
 

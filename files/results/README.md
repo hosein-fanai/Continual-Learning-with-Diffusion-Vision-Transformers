@@ -26,8 +26,8 @@ contain:
 - generated image grids; and
 - progressive denoising GIFs under `gifs/` or still images under `images/`.
 
-`common.train.train_model` creates and updates training artifacts;
-`common.train.report` writes final reports and samples in that execution's reserved
+`common.trainer.train_model` creates and updates training artifacts;
+`common.trainer.report` writes final reports and samples in that execution's reserved
 directory. The allocator never reuses an occupied directory. Preserve existing
 experiment records; direct report calls must use their own reserved path. Explicit
 task-checkpoint recovery keeps its separately authenticated checkpoint root.

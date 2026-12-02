@@ -25,7 +25,7 @@ import tensorflow as tf
 
 from common.config import Config, DatasetConfig, load_config
 from common.runtime import derive_seed
-from common.train import _report_final_visuals, main, report, train_model
+from common.trainer import _report_final_visuals, main, report, train_model
 from autoencoder.variational_autoencoder import VariationalAutoencoder
 from diffusion.models.wrapper.diffusion_model import DiffusionModel
 
@@ -283,7 +283,7 @@ class TrainReportingTests(unittest.TestCase):
                 }
             )
             with patch(
-                "common.train.resolve_continual_schedule", 
+                "common.trainer.resolve_continual_schedule", 
                 side_effect=RuntimeError("schedule boundary")
             ) as schedule, self.assertRaisesRegex(RuntimeError, "schedule boundary"):
                 train_model(
@@ -365,8 +365,8 @@ class TrainReportingTests(unittest.TestCase):
             "continual_details": {}
         }
         with tempfile.TemporaryDirectory() as temporary, \
-                patch("common.train.plot_history"), \
-                patch("common.train._report_final_visuals") as visuals:
+                patch("common.trainer.plot_history"), \
+                patch("common.trainer._report_final_visuals") as visuals:
             result = report(
                 history={"continual_accuracy": [0.25, 0.5]}, 
                 model=bundle, 
@@ -411,8 +411,8 @@ class TrainReportingTests(unittest.TestCase):
 
         bundle = {"generative_model": None, "continual_details": {}}
         with tempfile.TemporaryDirectory() as temporary, \
-                patch("common.train.plot_history"), \
-                patch("common.train._report_final_visuals"), \
+                patch("common.trainer.plot_history"), \
+                patch("common.trainer._report_final_visuals"), \
                 warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
             result = report(
@@ -448,9 +448,9 @@ class TrainReportingTests(unittest.TestCase):
 
         model = _FakeDiffusion()
         with tempfile.TemporaryDirectory() as temporary, \
-                patch("common.train.DiffusionModel", _FakeDiffusion), \
-                patch("common.train.create_gif") as create_gif, \
-                patch("common.train.plot_images") as plot_images:
+                patch("common.trainer.DiffusionModel", _FakeDiffusion), \
+                patch("common.trainer.create_gif") as create_gif, \
+                patch("common.trainer.plot_images") as plot_images:
             _report_final_visuals(
                 model, 
                 "MNIST", 
@@ -491,7 +491,7 @@ class TrainReportingTests(unittest.TestCase):
             None. The unittest instance owns the fixtures used by this case.
         """
 
-        with patch("common.train.plot_history") as plot_history:
+        with patch("common.trainer.plot_history") as plot_history:
             with self.assertRaisesRegex(TypeError, "history-plot saving"):
                 report(
                     history={"loss": [1.0]}, 
@@ -548,7 +548,7 @@ class TrainReportingTests(unittest.TestCase):
         """
 
         model = _FakeDiffusion()
-        with patch("common.train.DiffusionModel", _FakeDiffusion):
+        with patch("common.trainer.DiffusionModel", _FakeDiffusion):
             with self.assertRaisesRegex(TypeError, "final image saving"):
                 _report_final_visuals(
                     model, 
@@ -592,7 +592,7 @@ class TrainReportingTests(unittest.TestCase):
             None. The unittest instance owns the fixtures used by this case.
         """
 
-        with patch("common.train.get_datasets") as get_datasets:
+        with patch("common.trainer.get_datasets") as get_datasets:
             with self.assertRaisesRegex(ValueError, "training task"):
                 main(task="prediction")
 
@@ -640,17 +640,17 @@ class TrainReportingTests(unittest.TestCase):
             _run_state["results_path"] = concrete_path
             return history
 
-        with patch("common.train.configure_runtime"), patch(
-            "common.train.get_datasets", 
+        with patch("common.trainer.configure_runtime"), patch(
+            "common.trainer.get_datasets", 
             return_value=(object(), None)
         ), patch(
-            "common.train.get_model", 
+            "common.trainer.get_model", 
             return_value=model
         ), patch(
-            "common.train.train_model", 
+            "common.trainer.train_model", 
             side_effect=fake_train_model
         ), patch(
-            "common.train.report", 
+            "common.trainer.report", 
             return_value={"accuracy": 0.5}
         ) as report_mock:
             result = main(
@@ -673,7 +673,7 @@ class TrainReportingTests(unittest.TestCase):
 
         for epochs, fit_kwargs in ((0, {}), (1.5, {}), (True, {}), (3, {"epochs": 0})):
             with self.subTest(epochs=epochs, fit_kwargs=fit_kwargs), patch(
-                "common.train.ImageGenerator"
+                "common.trainer.ImageGenerator"
             ) as callback, self.assertRaisesRegex(ValueError, "positive integer"):
                 train_model(model=object(), trainset=object(), epochs=epochs, fit_kwargs=fit_kwargs)
             callback.assert_not_called()
@@ -687,9 +687,9 @@ class TrainReportingTests(unittest.TestCase):
 
         for outer_seed in (None, 9):
             with self.subTest(outer_seed=outer_seed), patch(
-                "common.train.configure_runtime"
+                "common.trainer.configure_runtime"
             ) as runtime, patch(
-                "common.train.get_datasets", side_effect=RuntimeError("loader boundary")
+                "common.trainer.get_datasets", side_effect=RuntimeError("loader boundary")
             ) as loader, self.assertRaisesRegex(RuntimeError, "loader boundary"):
                 main(task="continual", continually_learn_kwargs={"seed": 17}, seed=outer_seed)
             runtime.assert_called_once_with(dtype_policy="float32", deterministic_ops=False, seed=17)
@@ -709,7 +709,7 @@ class TrainReportingTests(unittest.TestCase):
             Config(dataset={"preprocess": "standarize"})
         config = Config()
         config.dataset.indices = [0, 0]
-        with patch("common.train.configure_runtime") as runtime, self.assertRaisesRegex(ValueError, "indices"):
+        with patch("common.trainer.configure_runtime") as runtime, self.assertRaisesRegex(ValueError, "indices"):
             main(config)
         runtime.assert_not_called()
         self.assertEqual(DatasetConfig(indices=[99, 3], name="cifar100").indices, [99, 3])

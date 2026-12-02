@@ -18,7 +18,7 @@ from common.learner import _load_continual_arrays, continually_learn
 from common.specialist_teacher_artifacts import (
     load_specialist_teacher_descriptors, normalize_specialist_teacher_descriptors, specialist_teacher_config
 )
-from common.train import main
+from common.trainer import main
 from common.tests import test_clean_classifier_training as classifier_fixtures
 from diffusion import DiffusionClassifier
 
@@ -61,7 +61,7 @@ class SpecialistTeacherArtifactTests(unittest.TestCase):
                 "noise": {"format": "config", "path": str(path)}
             })
             expected = object()
-            with patch("common.model.get_model", return_value=expected) as factory:
+            with patch("common.model_builder.get_model", return_value=expected) as factory:
                 self.assertIs(load_specialist_teacher_descriptors(descriptor)["noise"], expected)
             passed = factory.call_args.args[0]
             self.assertEqual(passed.model.weights_path, str(weights.resolve()))
@@ -110,7 +110,7 @@ class SpecialistTeacherArtifactTests(unittest.TestCase):
         transported = json.loads(json.dumps(descriptors))
         self.assertEqual(normalize_specialist_teacher_descriptors(transported), transported)
         expected_classifier, expected_noise = object(), object()
-        with patch("common.model.get_model", side_effect=[expected_classifier, expected_noise]) as factory:
+        with patch("common.model_builder.get_model", side_effect=[expected_classifier, expected_noise]) as factory:
             loaded = load_specialist_teacher_descriptors(transported)
         self.assertIs(loaded["classifier"], expected_classifier)
         self.assertIs(loaded["noise"], expected_noise)
@@ -225,11 +225,11 @@ class SpecialistTeacherArtifactTests(unittest.TestCase):
             training={"task": "continual", "seed": 19}
         )
         bundle = {"generative_model": object(), "classifier": object()}
-        with patch("common.train.configure_runtime") as configure, \
-             patch("common.train.get_datasets", return_value=(lambda: None, None)), \
-             patch("common.train.get_model", return_value=bundle) as factory, \
-             patch("common.train.train_model", return_value={}), \
-             patch("common.train.report", return_value={}), \
+        with patch("common.trainer.configure_runtime") as configure, \
+             patch("common.trainer.get_datasets", return_value=(lambda: None, None)), \
+             patch("common.trainer.get_model", return_value=bundle) as factory, \
+             patch("common.trainer.train_model", return_value={}), \
+             patch("common.trainer.report", return_value={}), \
              patch("common.specialist_teacher_artifacts.load_specialist_teacher_descriptors", 
                    return_value={"classifier": classifier, "noise": noise}), \
              redirect_stdout(io.StringIO()):

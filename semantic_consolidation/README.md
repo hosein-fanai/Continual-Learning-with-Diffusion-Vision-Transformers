@@ -154,7 +154,7 @@ does not need an invented dataset length.
 
 ```python
 from common.config import Config
-from common.model import get_model
+from common.model_builder import get_model
 from common.runtime import configure_runtime
 from semantic_consolidation.tmcl import TMCLTrainer
 from semantic_consolidation.tmcl_config import TMCLSettings

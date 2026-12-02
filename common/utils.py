@@ -107,7 +107,7 @@ def extract_features(
 
     from tensorflow.keras import models
 
-    from common.model import get_model
+    from common.model_builder import get_model
 
 
     conv_base = models.Sequential(

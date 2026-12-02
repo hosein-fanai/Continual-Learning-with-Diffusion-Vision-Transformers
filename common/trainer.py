@@ -49,7 +49,7 @@ from common.config import (
     save_config
 )
 from common.dataloader import get_datasets, get_dataset_spec, _resolve_dataset_options
-from common.model import get_model, validate_progressive_classifier_growth
+from common.model_builder import get_model, validate_progressive_classifier_growth
 from common.runtime import configure_runtime, derive_seed, effective_seed
 from common.recovery import (
     _artifact_recovery_descriptor, 

@@ -9,7 +9,7 @@ import tensorflow as tf
 from common.learner import _run_continual_tasks
 from common.runtime import configure_runtime
 from common.tests.test_continual_combination_matrix import tiny_network
-from common.train import train_model
+from common.trainer import train_model
 from diffusion import DiffusionClassifier
 
 
@@ -91,7 +91,7 @@ class Bfloat16ContinualRepairTests(unittest.TestCase):
             observed.append(fitted.network.num_classes)
             return result
 
-        with patch("common.train.train_model", side_effect=inspect_fit):
+        with patch("common.trainer.train_model", side_effect=inspect_fit):
             result = _run_continual_tasks(
                 class_num=4, class_order=[2, 0, 3, 1], task_size=2, 
                 load_dataset_fn=_raw_cohorts, load_dataset_fn_kwargs={"preprocess": None}, 

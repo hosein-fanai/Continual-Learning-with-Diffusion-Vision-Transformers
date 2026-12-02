@@ -9,7 +9,7 @@ import tensorflow as tf
 
 from common.config import DiffusionClassifierConfig, DiffusionClassifierV2Config
 from common.learner import _run_continual_tasks
-from common.model import get_model
+from common.model_builder import get_model
 from common.tests import test_clean_classifier_training as fixtures
 from common.tests.test_pretrained_backbones import _tiny_base
 from diffusion import DiffusionClassifier, DiffusionClassifierV2

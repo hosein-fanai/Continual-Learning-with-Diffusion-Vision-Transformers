@@ -172,7 +172,7 @@ For generative replay, set `model.name` to a conditional VAE or diffusion
 family and select the continual classifier with `model.classifier_name` and
 `model.classifier_kwargs`. The factories compile both models from `optimizer`;
 `continually_learn` trains and reports each enabled phase through
-`common.train`. Fixed-buffer replay suppresses generative-model construction.
+`common.trainer`. Fixed-buffer replay suppresses generative-model construction.
 Generated-image previews are enabled by default: one random image per generated
 replay class, plus a display-only null/unconditional image for diffusion models
 with classifier-free guidance. Set

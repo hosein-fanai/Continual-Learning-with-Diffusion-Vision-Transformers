@@ -10,7 +10,7 @@ import tensorflow as tf
 
 from common.config import Config
 from common.dataloader import _resolve_dataset_options
-from common.model import get_model
+from common.model_builder import get_model
 from common.runtime import configure_runtime
 from diffusion import (
     DiTClassifier, DiffusionClassifier, DiffusionClassifierV2, DiffusionModel, 

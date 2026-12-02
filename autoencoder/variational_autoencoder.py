@@ -24,7 +24,7 @@ from common.dataloader import get_dataset
 from common.gradients import apply_policy_gradients
 from common.keras_compat import compute_compiled_loss
 from common.keras_registry import register_canonical_keras_serializable
-from common.model import get_callbacks
+from common.model_builder import get_callbacks
 from common.runtime import derive_seed
 from common.random import SeedStream
 from common.callbacks.decoder_accuracy import DecoderAccuracy

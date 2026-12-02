@@ -152,7 +152,7 @@ mean clean timestep 0 for `None`, the full horizon for `-1`, or an exclusive
 generator's current lower bound. Call `evaluate_generator`,
 `evaluate_discriminator`, `evaluate(test_part=...)`, or
 `evaluate(eval_both=True)`; evaluating without a selected phase is rejected,
-while `common.train.report` selects both. For continual
+while `common.trainer.report` selects both. For continual
 `clf_distil_scope="replay_only"`, an explicit third replay-provenance tensor is
 preserved through raw and mapped V2 discriminator batches so teacher-targeted
 losses and their accuracy metric use replay rows only.

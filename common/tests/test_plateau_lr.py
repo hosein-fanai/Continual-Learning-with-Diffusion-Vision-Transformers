@@ -17,8 +17,8 @@ from common.callbacks.plateau_lr import (
     OffsetCosineDecay, PlateauLearningRate, ValidationEnsembleAccuracy
 )
 from common.config import Config
-from common.model import _make_optimizer
-from common.train import _fit_control_callbacks, _resolve_training_options, train_model
+from common.model_builder import _make_optimizer
+from common.trainer import _fit_control_callbacks, _resolve_training_options, train_model
 from diffusion.models.wrapper.diffusion_classifier_v2 import DiffusionClassifierV2
 from diffusion.models.transformer.di_t_classifier import DiTClassifier
 
@@ -148,7 +148,7 @@ class PlateauLearningRateTests(unittest.TestCase):
 
         model = MagicMock(spec=DiffusionClassifierV2)
         model.fit.return_value = {"val_classifier_accuracy": [0.5]}
-        with tempfile.TemporaryDirectory() as directory, patch("common.train.ImageGenerator") as image:
+        with tempfile.TemporaryDirectory() as directory, patch("common.trainer.ImageGenerator") as image:
             image.return_value.results_path = directory
             train_model(model=model, trainset=object(), valset=object(), 
                         results_path=directory, show_images=False, save_gifs=False, 
@@ -186,9 +186,9 @@ class PlateauLearningRateTests(unittest.TestCase):
                     fit = getattr(model, method)
                     fit.return_value = SimpleNamespace(history={monitor: [0.5]})
                     with tempfile.TemporaryDirectory() as directory, \
-                         patch("common.train.ImageGenerator") as image, \
-                         patch("common.train.callbacks.TensorBoard", wraps=tensorboard_type) as board_factory, \
-                         patch("common.train._fit_control_callbacks", wraps=_fit_control_callbacks) as control_factory:
+                         patch("common.trainer.ImageGenerator") as image, \
+                         patch("common.trainer.callbacks.TensorBoard", wraps=tensorboard_type) as board_factory, \
+                         patch("common.trainer._fit_control_callbacks", wraps=_fit_control_callbacks) as control_factory:
                         image.return_value.results_path = directory
                         train_model(
                             model=model, trainset=object(), valset=object() if validation else None, 
@@ -350,7 +350,7 @@ class PlateauLearningRateTests(unittest.TestCase):
 
         model = MagicMock(spec=DiffusionClassifierV2)
         model.fit.return_value = {"val_classifier_accuracy": [0.5]}
-        with tempfile.TemporaryDirectory() as directory, patch("common.train.ImageGenerator") as image:
+        with tempfile.TemporaryDirectory() as directory, patch("common.trainer.ImageGenerator") as image:
             image.return_value.results_path = directory
             train_model(model=model, trainset=object(), valset=object(), 
                         results_path=directory, show_images=False, save_gifs=False, 

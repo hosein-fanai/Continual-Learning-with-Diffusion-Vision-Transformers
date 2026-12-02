@@ -53,7 +53,7 @@ from common.keras_compat import (
 from common.runtime import derive_seed, effective_seed
 from common.random import SeedStream
 from common.validation import require
-from common.model import validate_progressive_depth_growth
+from common.model_builder import validate_progressive_depth_growth
 
 from autoencoder.variational_autoencoder import VariationalAutoencoder
 

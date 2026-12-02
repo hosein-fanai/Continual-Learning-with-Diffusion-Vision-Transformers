@@ -245,7 +245,7 @@ must be started again after the container restarts.
 
 Repository references: [results layout](files/results/README.md),
 [default configuration](files/configs/default.yaml), and
-[training log configuration](common/train.py).
+[training log configuration](common/trainer.py).
 [TensorBoard guide](https://www.tensorflow.org/tensorboard/get_started)
 
 ### 5. Run commands inside the container
@@ -567,7 +567,7 @@ transition steepness.
 ## Configuration-driven experiments
 
 `common.config` defines nested dataclasses and YAML serialization.
-`common.train` supports MNIST, Fashion-MNIST, CIFAR-10, and CIFAR-100 plus every
+`common.trainer` supports MNIST, Fashion-MNIST, CIFAR-10, and CIFAR-100 plus every
 end-to-end model family used by the project. Set `model.name` for the generic
 path; leave it `null` to retain the original DiT/DiT-classifier behavior.
 
@@ -576,10 +576,10 @@ The public orchestration surface is intentionally small:
 | Stage | API |
 | --- | --- |
 | Data | `common.dataloader.get_datasets(config)` |
-| Model | `common.model.get_model(config)` |
-| Training | `common.train.train_model(config, model, trainset, valset)` |
-| Reporting | `common.train.report(config, history, model, trainset, valset)` |
-| All stages | `common.train.main(config)` |
+| Model | `common.model_builder.get_model(config)` |
+| Training | `common.trainer.train_model(config, model, trainset, valset)` |
+| Reporting | `common.trainer.report(config, history, model, trainset, valset)` |
+| All stages | `common.trainer.main(config)` |
 | Continual learning | `common.learner.continually_learn(config)` |
 
 See [`common/README.md`](common/README.md) for the concise API guide. Exact
@@ -595,7 +595,7 @@ format.
 
 ```python
 from common.config import load_config
-from common.train import main
+from common.trainer import main
 
 
 config = load_config("files/configs/default.yaml")
@@ -624,7 +624,7 @@ class per task. Larger automatic tasks partition `class_order` by `task_size`;
 `task_order_mode="random"` shuffles complete groups without changing their
 contents. Explicit `task_groups` can define an exact grouped-class schedule.
 Config mode builds the loader and model bundle through
-`common.dataloader.get_datasets` and `common.model.get_model`; every classifier
+`common.dataloader.get_datasets` and `common.model_builder.get_model`; every classifier
 and replay-model phase then uses the shared training and reporting APIs.
 
 Use fixed pixel scaling for strict class-incremental experiments so preprocessing
@@ -736,7 +736,7 @@ rejected. With it disabled, the supplied compile configuration is used.
 
 Each task rebuilds its training and validation inputs as `tf.data.Dataset`
 pipelines. Both training and test evaluation are reported through
-`common.train`. Fixed-buffer and generative rehearsal are mutually exclusive.
+`common.trainer`. Fixed-buffer and generative rehearsal are mutually exclusive.
 Configured sample limits, shuffling, raw-image padding, and seed are preserved
 inside the task loop. Typed replay models derive padded dimensions from the
 dataset; fresh and restored continual diffusion constructors receive raw
@@ -842,7 +842,7 @@ flowchart TB
     train --> report[Held-out reports and artifacts]
 ```
 
-`common.train.main` configures seeds and Keras policy before dataset/model
+`common.trainer.main` configures seeds and Keras policy before dataset/model
 construction. `get_datasets` provides batched data for ordinary training or a
 callable six-array loader for continual learning. `get_model` builds a model or
 classifier/generator bundle. `train_model` dispatches ordinary, progressive,
@@ -920,7 +920,7 @@ consistent with the actual source rather than inventing a second API.
 | [common/learner.py](common/learner.py) | Class-incremental experiment orchestration for configuration-driven and direct training. |
 | [common/masked_loss.py](common/masked_loss.py) | Serializable MAE/MSE losses for comparing predictions with target prefixes. |
 | [common/mechanistic.py](common/mechanistic.py) | Mechanistic and replay-quality measurements for continual experiments. |
-| [common/model.py](common/model.py) | Construct, compile, initialize, and copy the project's model families. |
+| [common/model_builder.py](common/model_builder.py) | Construct, compile, initialize, and copy the project's model families. |
 | [common/random.py](common/random.py) | Checkpointed random streams for TensorFlow graphs and XLA compilation. |
 | [common/recovery.py](common/recovery.py) | Atomic task-boundary recovery primitives for continual experiments. |
 | [common/replay_buffer.py](common/replay_buffer.py) | Manage continual-learning replay storage, candidate sampling, and cache reuse. |
@@ -931,7 +931,7 @@ consistent with the actual source rather than inventing a second API.
 | [common/study_artifacts.py](common/study_artifacts.py) | Source and completed-run integrity shared by the ordinary research studies. |
 | [common/tensor_inventory.py](common/tensor_inventory.py) | Count shared live tensor payloads without importing an experimental route. |
 | [common/test.py](common/test.py) | Discover and run maintained test directories, audit registered classes, and enforce Python source contracts. |
-| [common/train.py](common/train.py) | Orchestrate Config/direct-mode dataset loading, training, and reporting. |
+| [common/trainer.py](common/trainer.py) | Orchestrate Config/direct-mode dataset loading, training, and reporting. |
 | [common/utils.py](common/utils.py) | Initialize notebook paths, plot outputs, extract features, and persist samples. |
 | [common/validation.py](common/validation.py) | Provide optimization-invariant assertion semantics for project invariants. |
 | [diffusion/__init__.py](diffusion/__init__.py) | Lazy public API for diffusion networks, wrappers, layers, and schedules. |

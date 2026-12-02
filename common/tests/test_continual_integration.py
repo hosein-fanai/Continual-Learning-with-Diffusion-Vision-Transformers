@@ -623,8 +623,8 @@ class ContinualIntegrationTests(unittest.TestCase):
                 with self.subTest(mode=mode), patch(
                     "tensorflow.keras.datasets.mnist.load_data", 
                     return_value=((pixels, labels), (pixels, labels))
-                ), patch("common.train.train_model", return_value={}) as fit, patch(
-                    "common.train.report", return_value={}
+                ), patch("common.trainer.train_model", return_value={}) as fit, patch(
+                    "common.trainer.report", return_value={}
                 ):
                     details = _run_continual_tasks(
                         class_num=3, task_size=2, load_dataset_fn=load_mnist, 

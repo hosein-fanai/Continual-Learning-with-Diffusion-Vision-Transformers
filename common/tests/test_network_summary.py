@@ -10,7 +10,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.learner import _run_continual_tasks
-from common.model import get_model
+from common.model_builder import get_model
 from common.tests.test_wrapper_verified_repairs import _network
 from diffusion import DiffusionClassifier, DiffusionModel, DiffusionTransformer
 
@@ -126,7 +126,7 @@ class NetworkSummaryOwnershipTests(unittest.TestCase):
 
                 with patch.object(tf.keras.Model, "summary", autospec=True, 
                                   side_effect=record_summary), patch(
-                    "common.train.train_model", side_effect=_ReachedTraining
+                    "common.trainer.train_model", side_effect=_ReachedTraining
                 ) as train:
                     with self.assertRaises(_ReachedTraining):
                         _run_continual_tasks(

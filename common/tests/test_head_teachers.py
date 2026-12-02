@@ -15,7 +15,7 @@ from common.learner import continually_learn
 from common.runtime import configure_runtime
 from common.tests import test_clean_classifier_training as classifier_fixtures
 from common.tests import test_dual_teachers as dual_fixtures
-from common.train import train_model
+from common.trainer import train_model
 from diffusion import DiffusionClassifier, DiffusionClassifierV2, DiffusionModel
 
 

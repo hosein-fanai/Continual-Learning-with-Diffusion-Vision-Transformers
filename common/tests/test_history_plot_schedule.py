@@ -16,7 +16,7 @@ from matplotlib import pyplot as plt
 import numpy as np
 import pandas as pd
 
-from common.train import _RecordedHistory
+from common.trainer import _RecordedHistory
 from common.utils import _history_metric_epochs, plot_history
 
 

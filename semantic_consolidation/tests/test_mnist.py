@@ -198,7 +198,7 @@ class MNISTSemanticTests(unittest.TestCase):
         with patch("common.runtime.configure_runtime"), \
         patch("common.dataloader.load_mnist", return_value=arrays) as mnist, \
         patch("common.dataloader.load_cifar10", side_effect=AssertionError("CIFAR loader reached.")), \
-        patch("common.model.get_model", side_effect=RuntimeError("Factory boundary.")) as factory:
+        patch("common.model_builder.get_model", side_effect=RuntimeError("Factory boundary.")) as factory:
             with self.assertRaisesRegex(RuntimeError, "Factory boundary"):
                 run_experiment(config)
         mnist.assert_called_once()

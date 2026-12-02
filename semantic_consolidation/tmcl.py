@@ -24,7 +24,7 @@ from common.recovery import (
 )
 from common.runtime import derive_seed
 from common.study_artifacts import source_files
-from common.train import train_model
+from common.trainer import train_model
 from semantic_consolidation.augmentation import native_image_shape
 from semantic_consolidation.tmcl_adapter import TMCLDiTAdapter
 from semantic_consolidation.tmcl_config import TMCLSettings

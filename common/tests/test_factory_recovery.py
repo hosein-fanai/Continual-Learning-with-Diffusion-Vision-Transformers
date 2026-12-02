@@ -15,7 +15,7 @@ import tensorflow as tf
 
 from common.config import Config, load_config, save_config
 from common.recovery import load_task_checkpoint
-from common.train import main
+from common.trainer import main
 
 
 def _pixels() -> tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]]:

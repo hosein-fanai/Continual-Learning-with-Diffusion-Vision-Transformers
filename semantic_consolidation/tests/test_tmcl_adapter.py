@@ -10,7 +10,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config
-from common.model import get_model
+from common.model_builder import get_model
 from semantic_consolidation.tmcl_adapter import TMCLDiTAdapter
 
 

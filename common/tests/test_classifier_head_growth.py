@@ -5,7 +5,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.keras_compat import register_optimizer_variables
-from common.model import expand_classifier_head
+from common.model_builder import expand_classifier_head
 
 
 class ClassifierHeadGrowthTests(unittest.TestCase):

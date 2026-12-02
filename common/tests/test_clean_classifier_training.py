@@ -14,7 +14,7 @@ from common.config import (
     Config, DiffusionClassifierConfig, DiffusionClassifierV2Config, 
     load_config, save_config
 )
-from common.model import get_model
+from common.model_builder import get_model
 from diffusion import DiTClassifier, DiffusionClassifier, DiffusionClassifierV2
 
 

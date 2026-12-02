@@ -33,7 +33,7 @@ from . import NetworkName, TrainType, validate_barlow_backbone
 from common.validation import require
 from common.random import SeedStream
 from common.runtime import derive_seed
-from common.model import expand_classifier_head, validate_progressive_classifier_growth
+from common.model_builder import expand_classifier_head, validate_progressive_classifier_growth
 from common.keras_compat import register_optimizer_variables
 
 from autoencoder.variational_autoencoder import VariationalAutoencoder

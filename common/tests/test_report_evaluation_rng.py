@@ -10,7 +10,7 @@ import tensorflow as tf
 
 from common.config import Config
 from common.random import SeedStream
-from common.train import (
+from common.trainer import (
     _fit_control_callbacks, _report_evaluation_random_streams, 
     _resolve_training_options, report
 )

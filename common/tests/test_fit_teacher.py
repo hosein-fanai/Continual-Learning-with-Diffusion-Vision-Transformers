@@ -8,7 +8,7 @@ import tensorflow as tf
 
 from common.config import DiffusionClassifierConfig, DiffusionModelConfig
 from common.learner import _run_continual_tasks
-from common.train import train_model
+from common.trainer import train_model
 from diffusion import DiTClassifier, DiffusionClassifier, DiffusionModel, DiffusionTransformer
 
 

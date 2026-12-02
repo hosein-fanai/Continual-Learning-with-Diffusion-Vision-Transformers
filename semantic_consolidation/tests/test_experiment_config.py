@@ -138,7 +138,7 @@ class ExperimentConfigTests(unittest.TestCase):
         with patch("common.runtime.configure_runtime"), \
         patch("common.dataloader.load_cifar10", return_value=(images, labels, images, labels, images, labels)), \
         patch("semantic_consolidation.generative_replay.PretrainedReplayGenerator", return_value=generator) as loader, \
-        patch("common.model.get_model", side_effect=AssertionError("Student construction reached.")) as factory, \
+        patch("common.model_builder.get_model", side_effect=AssertionError("Student construction reached.")) as factory, \
         patch("semantic_consolidation.tmcl.TMCLTrainer.run_session", side_effect=AssertionError("Training reached.")) as session:
             with self.assertRaisesRegex(ValueError, "generator dataset"):
                 run_experiment(config)

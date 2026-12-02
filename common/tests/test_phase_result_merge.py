@@ -2,7 +2,7 @@
 
 Small mappings and mocked phase execution exercise metric preservation without
 training networks. The production merge and fit/evaluate dispatch methods run
-directly; the progressive orchestration case also runs common.train.train_model.
+directly; the progressive orchestration case also runs common.trainer.train_model.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from functools import partial
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from common.train import train_model
+from common.trainer import train_model
 from diffusion.models.wrapper.diffusion_classifier_v2 import DiffusionClassifierV2
 
 
@@ -292,8 +292,8 @@ class PhaseMergeCallerTests(unittest.TestCase):
         model.fit_discriminator.return_value = SimpleNamespace(history=discriminator)
         dataset = object()
 
-        with patch("common.train.validate_progressive_classifier_growth"), patch(
-            "common.train.ImageGenerator", return_value=SimpleNamespace(results_path=None)
+        with patch("common.trainer.validate_progressive_classifier_growth"), patch(
+            "common.trainer.ImageGenerator", return_value=SimpleNamespace(results_path=None)
         ):
             result = train_model(
                 model=model, trainset=dataset, fit_method="fit_progressively", 

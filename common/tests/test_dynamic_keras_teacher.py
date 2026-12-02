@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import tensorflow as tf
 
-from common.model import get_model
+from common.model_builder import get_model
 from common.tests import test_fit_keras_teacher as fixtures
 from common.tests.test_pretrained_backbones import _tiny_base
 from diffusion import DiffusionClassifier, DiffusionClassifierV2

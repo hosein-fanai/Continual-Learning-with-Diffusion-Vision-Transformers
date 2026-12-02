@@ -165,7 +165,7 @@ class MatchCurrentReplayTests(unittest.TestCase):
             fixtures.ContinualIntegrationTests._template(template)
             arguments = self._arguments(template)
             arguments["task_groups"] = [[0], [1, 2]]
-            with patch("common.train.train_model", side_effect=AssertionError("Unbalanced stream started training")) as fit:
+            with patch("common.trainer.train_model", side_effect=AssertionError("Unbalanced stream started training")) as fit:
                 with self.assertRaisesRegex(ValueError, "equal positive current-class counts"):
                     _run_continual_tasks(**arguments)
             fit.assert_not_called()

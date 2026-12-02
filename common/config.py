@@ -2098,7 +2098,7 @@ class ContinuallyLearnConfig(KwargsMixin):
             the next expanded classifier. Defaults to ``True``.
         use_loaded_opt (bool): Reconstruct a fresh optimizer from the configuration stored
             with the classifier template. Optimizer slots and its iteration counter are
-            intentionally not reused by :func:`common.model.get_model`. Defaults to
+            intentionally not reused by :func:`common.model_builder.get_model`. Defaults to
             ``True``.
         reinstantiate_optimizer (bool): Reset the ordinary diffusion student's optimizer
             before each task fit, preserving its configured schedule and clipping.

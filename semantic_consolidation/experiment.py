@@ -452,7 +452,7 @@ def run_experiment(config: object) -> dict[str, object]:
     from common.config import Config, OptimizerConfig, resolve_continual_schedule, save_config
     from common.dataloader import get_dataset_spec, load_cifar10, load_cifar100, load_mnist
     from common.learner import _balanced_generation_labels, _limit_samples, _matched_current_class_count
-    from common.model import get_model
+    from common.model_builder import get_model
     from common.recovery import find_latest_task_checkpoint, fingerprint_state
     from common.result_directory import reserve_result_directory
     from common.runtime import configure_runtime, derive_seed, effective_seed

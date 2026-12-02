@@ -11,7 +11,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config, ModelConfig, load_config, save_config
-from common.model import get_model
+from common.model_builder import get_model
 
 
 _BACKBONES = (

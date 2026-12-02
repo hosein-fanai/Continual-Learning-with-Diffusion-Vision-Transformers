@@ -28,7 +28,7 @@ import tensorflow as tf
 from autoencoder import VAEClassifier, VariationalAutoencoder
 from common.config import Config
 from common.dataloader import preprocess_dataset
-from common.model import _get_classifier_model, _make_optimizer, copy_model
+from common.model_builder import _get_classifier_model, _make_optimizer, copy_model
 from common.replay_buffer import ReplayBuffer
 from common.runtime import configure_runtime
 from diffusion import (

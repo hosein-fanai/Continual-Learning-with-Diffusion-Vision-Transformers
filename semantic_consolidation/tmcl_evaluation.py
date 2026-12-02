@@ -17,9 +17,9 @@ import numpy as np
 import tensorflow as tf
 
 from common.dataloader import get_dataset
-from common.model import _get_classifier_model
+from common.model_builder import _get_classifier_model
 from common.runtime import derive_seed
-from common.train import train_model
+from common.trainer import train_model
 from semantic_consolidation.tmcl_optimizers import TMCLSGD
 
 

@@ -17,7 +17,7 @@ from common.config import Config, load_config, save_config
 from common.current_task_teacher import make_current_task_teacher
 from common.learner import continually_learn
 from common.tests import test_dual_teachers as dual_fixtures
-from common.train import train_model
+from common.trainer import train_model
 from diffusion import DiffusionClassifier, DiffusionClassifierV2
 
 
@@ -271,7 +271,7 @@ class DualTeacherApiTests(unittest.TestCase):
         results = tf.function(model.train_step)((self.images, self.labels))
         self.assertGreater(float(results["classifier_loss"]), 0.)
         self.assertEqual(int(model.optimizer.iterations), 1)
-        with patch("common.train.train_model", side_effect=AssertionError("invalid KD reached training")), \
+        with patch("common.trainer.train_model", side_effect=AssertionError("invalid KD reached training")), \
              self.assertRaisesRegex(ValueError, "positive|active|objective"), \
              redirect_stdout(io.StringIO()):
             continually_learn(

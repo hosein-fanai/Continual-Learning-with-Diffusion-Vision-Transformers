@@ -15,7 +15,7 @@ from common.runtime import configure_runtime
 from common.tests import test_callable_teachers as callable_fixtures
 from common.tests import test_clean_classifier_training as classifier_fixtures
 from common.tests import test_fit_teacher as fit_fixtures
-from common.train import train_model
+from common.trainer import train_model
 from diffusion import (
     DiffusionClassifier, DiffusionClassifierV2, DiffusionModel, DiffusionTransformer
 )
@@ -457,7 +457,7 @@ class DualTeacherTests(unittest.TestCase):
                         optimizer=tf.keras.optimizers.SGD(.01), 
                         loss="sparse_categorical_crossentropy", metrics=["accuracy"]))
                 with patch("common.learner.make_current_task_teacher", side_effect=factory), \
-                     patch("common.train.train_model", side_effect=train):
+                     patch("common.trainer.train_model", side_effect=train):
                     details = _run_continual_tasks(**options)
                 self.assertEqual(len(current_models), 2)
                 self.assertEqual(set(teacher_training), {0, 1})

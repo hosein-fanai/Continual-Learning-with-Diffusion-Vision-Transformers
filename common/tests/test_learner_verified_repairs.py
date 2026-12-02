@@ -16,12 +16,12 @@ import tensorflow as tf
 from common.config import Config
 from common.dataloader import get_datasets, _resolve_dataset_options
 from common.learner import _run_continual_tasks
-from common.model import get_model, validate_progressive_classifier_growth
+from common.model_builder import get_model, validate_progressive_classifier_growth
 from common.recovery import (
     callback_recovery_descriptor, fingerprint_state, load_task_checkpoint, 
     save_task_checkpoint
 )
-from common.train import main
+from common.trainer import main
 from common.tests import test_continual_integration as integration_fixtures
 
 

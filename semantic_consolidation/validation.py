@@ -18,7 +18,7 @@ def make_phase_validation(
     """Measure the held-out macro accuracy, a balanced training subset and fixed denoising loss."""
 
     from common.learner import _label_ids, _predict_diffusion_classes_on_network
-    from common.train import _report_evaluation_random_streams
+    from common.trainer import _report_evaluation_random_streams
     from semantic_consolidation.weight_source import joint_loss_for_network
 
 

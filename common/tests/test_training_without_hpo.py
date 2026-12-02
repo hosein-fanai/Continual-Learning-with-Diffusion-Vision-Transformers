@@ -26,7 +26,7 @@ class TrainingWithoutHpoTests(unittest.TestCase):
             return original_import(name, *args, **kwargs)
 
         with tempfile.TemporaryDirectory() as directory, patch("builtins.__import__", new=guarded_import):
-            from common.train import train_model
+            from common.trainer import train_model
 
 
             model = tf.keras.Sequential([tf.keras.Input(tuple([1])), tf.keras.layers.Dense(1)])

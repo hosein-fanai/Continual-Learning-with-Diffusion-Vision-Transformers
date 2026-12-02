@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import tensorflow as tf
 
-from common.train import _plain_metric_values, report
+from common.trainer import _plain_metric_values, report
 from diffusion.models.wrapper.diffusion_classifier import DiffusionClassifier
 from diffusion.models.wrapper.diffusion_classifier_v2 import DiffusionClassifierV2
 
@@ -62,7 +62,7 @@ class ReportingScalarMetricTests(unittest.TestCase):
                 if is_diffusion:
                     model.evaluate_ensemble_accuracy.return_value = tf.constant(0.875)
                 with tempfile.TemporaryDirectory() as temporary, \
-                        patch("common.train._report_final_visuals"):
+                        patch("common.trainer._report_final_visuals"):
                     result = report(
                         model=model, 
                         trainset=object(), 

@@ -13,7 +13,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config, load_config, save_config
-from common.train import _report_final_visuals, _resolve_reporting_options, report
+from common.trainer import _report_final_visuals, _resolve_reporting_options, report
 from common.utils import plot_images
 from diffusion.models.transformer.di_t_classifier import DiTClassifier
 from diffusion.models.wrapper.diffusion_classifier import DiffusionClassifier
@@ -78,8 +78,8 @@ class GenerationModeTests(unittest.TestCase):
         """Resolve four mode specifications and reuse each image batch for its PNG and GIF."""
 
         model = _Sampler()
-        with tempfile.TemporaryDirectory() as directory, patch("common.train.DiffusionModel", _Sampler), \
-                patch("common.train.plot_images") as plot, patch("common.train.create_gif") as gif:
+        with tempfile.TemporaryDirectory() as directory, patch("common.trainer.DiffusionModel", _Sampler), \
+                patch("common.trainer.plot_images") as plot, patch("common.trainer.create_gif") as gif:
             _report_final_visuals(
                 model, "mnist", directory, False, True, True, 9, 9.0, 17, 
                 final_generation_modes=MODES, final_generation_network_name="ema", verbose=True
@@ -109,7 +109,7 @@ class GenerationModeTests(unittest.TestCase):
 
         model = _Sampler()
         model.test_steps, model.test_eta = 17, 0.25
-        with patch("common.train.DiffusionModel", _Sampler), patch("common.train.plot_images"):
+        with patch("common.trainer.DiffusionModel", _Sampler), patch("common.trainer.plot_images"):
             _report_final_visuals(model, "mnist", None, True, False, False, 9, 9.0, 17, 
                                   final_generation_modes=[MODES[2]])
         self.assertEqual(model.calls[0]["steps"], 17)
@@ -122,8 +122,8 @@ class GenerationModeTests(unittest.TestCase):
 
         model = _Sampler()
         model.use_ema = False
-        with tempfile.TemporaryDirectory() as directory, patch("common.train.DiffusionModel", _Sampler), \
-                patch("common.train.plot_images"):
+        with tempfile.TemporaryDirectory() as directory, patch("common.trainer.DiffusionModel", _Sampler), \
+                patch("common.trainer.plot_images"):
             _report_final_visuals(model, "mnist", directory, False, True, False, 2, 3.0, 17, 
                                   final_generation_modes=[MODES[2]], final_generation_network_name="ema")
             manifest = json.loads((Path(directory) / "final-generation-modes.json").read_text())
@@ -153,7 +153,7 @@ class GenerationModeTests(unittest.TestCase):
             raise RuntimeError("sampling interrupted")
 
         model.sample = failed_sample
-        with patch("common.train.DiffusionModel", _Sampler):
+        with patch("common.trainer.DiffusionModel", _Sampler):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 _report_final_visuals(model, "mnist", None, True, False, False, 2, 3.0, 17, 
                                       final_generation_modes=[MODES[2]])
@@ -173,7 +173,7 @@ class GenerationModeTests(unittest.TestCase):
         ]
         for modes in invalid_modes:
             model = _Sampler()
-            with self.subTest(modes=modes), patch("common.train.DiffusionModel", _Sampler):
+            with self.subTest(modes=modes), patch("common.trainer.DiffusionModel", _Sampler):
                 with self.assertRaises(ValueError):
                     _report_final_visuals(model, "mnist", None, True, False, False, 2, 3.0, 17, 
                                           final_generation_modes=modes)
@@ -205,8 +205,8 @@ class GenerationModeTests(unittest.TestCase):
         config.reporting.run_trainset_eval = config.reporting.run_valset_eval = False
         config.reporting.save_history_plot = config.reporting.save_csv = False
         model = _Sampler()
-        with tempfile.TemporaryDirectory() as directory, patch("common.train.DiffusionModel", _Sampler), \
-                patch("common.train._report_final_visuals") as visuals:
+        with tempfile.TemporaryDirectory() as directory, patch("common.trainer.DiffusionModel", _Sampler), \
+                patch("common.trainer._report_final_visuals") as visuals:
             config.training.results_path = directory
             report(config=config, model=model, history={})
         self.assertEqual(visuals.call_args.kwargs["final_generation_modes"], MODES)
@@ -244,7 +244,7 @@ class GenerationModeTests(unittest.TestCase):
             first_images.append(np.asarray(images).copy())
             return plot_images(images, **kwargs)
 
-        with tempfile.TemporaryDirectory() as directory, patch("common.train.plot_images", side_effect=render):
+        with tempfile.TemporaryDirectory() as directory, patch("common.trainer.plot_images", side_effect=render):
             _report_final_visuals(model, "mnist", directory, False, True, True, 2, 3.0, 17, 
                                   final_generation_modes=modes, final_generation_network_name="ema")
             np.testing.assert_array_equal(model._random_streams["sampling"].state.numpy(), before)
@@ -255,7 +255,7 @@ class GenerationModeTests(unittest.TestCase):
                 for key in ("image", "gif"):
                     with Image.open(Path(directory) / row[key]) as artifact:
                         artifact.verify()
-        with patch("common.train.plot_images", side_effect=lambda images, **kw: repeated_images.append(np.asarray(images).copy())):
+        with patch("common.trainer.plot_images", side_effect=lambda images, **kw: repeated_images.append(np.asarray(images).copy())):
             _report_final_visuals(model, "mnist", None, True, False, False, 2, 3.0, 17, 
                                   final_generation_modes=modes, final_generation_network_name="ema")
         for expected, actual in zip(first_images, repeated_images):

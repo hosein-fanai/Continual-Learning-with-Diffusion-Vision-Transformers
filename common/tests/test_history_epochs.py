@@ -16,7 +16,7 @@ from matplotlib import pyplot as plt
 import numpy as np
 import pandas as pd
 
-from common.train import report
+from common.trainer import report
 from common.utils import plot_history
 
 
@@ -122,7 +122,7 @@ class HistoryEpochTests(unittest.TestCase):
     def test_validation_only_auxiliary_uses_known_ordinary_fit_axis(self) -> None:
         """Keep supplied fit dates and infer missing diagnostics from the longest training axis."""
 
-        from common.train import _report_history_epochs
+        from common.trainer import _report_history_epochs
 
 
         history = {"loss": [4., 3., 2., 1.], "noise_loss": [3., 2., 1., 0.], 
@@ -142,7 +142,7 @@ class HistoryEpochTests(unittest.TestCase):
 
         from types import SimpleNamespace
         import tensorflow as tf
-        from common.train import _fit_with_callback_cleanup, _report_history_epochs
+        from common.trainer import _fit_with_callback_cleanup, _report_history_epochs
 
 
         def fit(callbacks: Sequence[tf.keras.callbacks.Callback]) -> tf.keras.callbacks.History:
@@ -179,7 +179,7 @@ class HistoryEpochTests(unittest.TestCase):
     def test_epoch_observer_participates_in_strict_callback_recovery(self) -> None:
         """Authenticate and restore prior observation coordinates through the actual recovery API."""
 
-        from common.train import _MetricEpochRecorder
+        from common.trainer import _MetricEpochRecorder
         from common.recovery import (callback_recovery_descriptor, callback_recovery_state, 
                                      restore_callback_recovery_state)
 
@@ -200,7 +200,7 @@ class HistoryEpochTests(unittest.TestCase):
         """Actual callback logs survive resumed fitting and drive CSV dates without schedule inference."""
 
         import tensorflow as tf
-        from common.train import _fit_with_callback_cleanup, _report_history_epochs
+        from common.trainer import _fit_with_callback_cleanup, _report_history_epochs
 
 
         class AuxiliaryMetric(tf.keras.callbacks.Callback):
@@ -264,7 +264,7 @@ class HistoryEpochTests(unittest.TestCase):
     def test_report_uses_same_metadata_for_full_and_partial_figures(self) -> None:
         """Both report views receive the exact cadence rather than independent length estimates."""
 
-        with patch("common.train.plot_history") as plotted:
+        with patch("common.trainer.plot_history") as plotted:
             report(
                 history={"loss": [5., 4., 3., 2., 1.], "val_loss": [4.5, 2.5]}, 
                 model=object(), show_history_plot=True, save_csv=False, 
@@ -340,9 +340,9 @@ class HistoryEpochTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             template = Path(directory) / "template.h5"
             ContinualIntegrationTests._template(template)
-            with patch("common.train.train_model", side_effect=fit_fixture), patch(
-                "common.train.report", side_effect=report_fixture
-            ), patch("common.train.plot_history") as plotted:
+            with patch("common.trainer.train_model", side_effect=fit_fixture), patch(
+                "common.trainer.report", side_effect=report_fixture
+            ), patch("common.trainer.plot_history") as plotted:
                 _run_continual_tasks(
                     class_num=3, task_size=2, load_dataset_fn=ContinualIntegrationTests._loader, 
                     load_dataset_fn_kwargs={"preprocess": None}, 
@@ -362,7 +362,7 @@ class HistoryEpochTests(unittest.TestCase):
         """A selected V2 phase has ordinary epochs; a merged V2 fit retains explicit metadata only."""
 
         from unittest.mock import MagicMock
-        from common.train import _report_history_epochs
+        from common.trainer import _report_history_epochs
         from diffusion import DiffusionClassifierV2
 
 
@@ -382,7 +382,7 @@ class HistoryEpochTests(unittest.TestCase):
     def test_disabled_history_outputs_skip_coordinate_resolution_and_plotting(self) -> None:
         """An evaluation-only report does not inspect ambiguous history it was not asked to emit."""
 
-        with patch("common.train._report_history_epochs") as resolve, patch("common.train.plot_history") as plotted:
+        with patch("common.trainer._report_history_epochs") as resolve, patch("common.trainer.plot_history") as plotted:
             result = report(
                 history={"loss": [3., 2., 1.], "val_loss": [1.5]}, 
                 model=object(), show_history_plot=False, save_history_plot=False, save_csv=False, 

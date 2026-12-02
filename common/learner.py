@@ -44,7 +44,7 @@ from collections.abc import Callable, Mapping, Sequence
 
 from common.config import Config, normalize_training_task, resolve_continual_schedule
 from common.utils import CL_plot
-from common.model import (
+from common.model_builder import (
     get_model, 
     copy_model, 
     get_callbacks, 
@@ -2044,7 +2044,7 @@ def _run_continual_tasks(
         raise ValueError("fit_kwargs must include stage_tasks for fit_progressively.")
 
 
-    from common.train import _PROGRESSIVE_FIT_KEYS, report, train_model
+    from common.trainer import _PROGRESSIVE_FIT_KEYS, report, train_model
 
 
     def _train_task_model(
@@ -3723,7 +3723,7 @@ def _run_continual_tasks(
     def report_phase_accuracy(phase: str, epoch: int) -> None:
         """Check each seen task with a single primary-head prediction per held-out image."""
 
-        from common.train import _report_evaluation_random_streams
+        from common.trainer import _report_evaluation_random_streams
 
 
         learned_groups = internal_task_groups[:task_index + 1]
@@ -5515,7 +5515,7 @@ def continually_learn(
     """Run continual learning through a typed Config, configuration mapping, or direct keywords.
 
     Config mode requires training.task='continual' and delegates model/data construction,
-    fitting, reporting, and artifact handling to common.train.main. Direct mode calls the
+    fitting, reporting, and artifact handling to common.trainer.main. Direct mode calls the
     task runner with existing objects and does not merge keyword overrides into a supplied
     Config. Model mutations, split isolation, random streams, plotting, and checkpoint
     effects follow the selected mode.
@@ -5575,7 +5575,7 @@ def continually_learn(
         )
 
 
-    from common.train import main
+    from common.trainer import main
 
 
     run = main(

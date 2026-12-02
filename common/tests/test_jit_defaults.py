@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import tensorflow as tf
 
-from common.model import _get_classifier_model, get_compile_args
+from common.model_builder import _get_classifier_model, get_compile_args
 
 
 class JitDefaultsTests(unittest.TestCase):

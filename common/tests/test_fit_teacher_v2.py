@@ -6,7 +6,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.tests import test_fit_teacher as fixtures
-from common.train import train_model
+from common.trainer import train_model
 from diffusion.models.wrapper.diffusion_classifier_v2 import DiffusionClassifierV2
 
 

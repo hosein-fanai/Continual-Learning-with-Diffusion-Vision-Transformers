@@ -53,7 +53,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
     """Load a YAML configuration and optionally execute its training pipeline.
 
     Without --train/-t, successful loading and Config construction complete the
-    command. With the flag, common.train.main builds, trains, evaluates, and saves
+    command. With the flag, common.trainer.main builds, trains, evaluates, and saves
     the configured experiment. The function returns a status; script execution
     turns it into the process exit code through SystemExit.
 
@@ -74,7 +74,7 @@ def cli(argv: Sequence[str] | None = None) -> int:
 
     # Run the configured training pipeline only when explicitly requested.
     if args.train:
-        from common.train import main
+        from common.trainer import main
 
 
         main(config)

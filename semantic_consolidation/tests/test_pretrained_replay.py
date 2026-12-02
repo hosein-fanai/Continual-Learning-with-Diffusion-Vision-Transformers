@@ -17,7 +17,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config, save_config
-from common.model import get_model
+from common.model_builder import get_model
 from diffusion import DiffusionModel
 from semantic_consolidation.generative_replay import PretrainedReplayGenerator
 
@@ -90,7 +90,7 @@ class PretrainedReplayTests(unittest.TestCase):
             weights = root / "generator.weights.h5"
             weights.write_bytes(b"authenticated fixture; model loading is mocked")
             wrapper = self.make_mock_wrapper()
-            with patch("common.model.get_model", return_value=wrapper) as factory:
+            with patch("common.model_builder.get_model", return_value=wrapper) as factory:
                 generator = PretrainedReplayGenerator(path)
             passed = factory.call_args.args[0]
             self.assertEqual(passed.model.weights_path, str(weights.resolve()))
@@ -111,7 +111,7 @@ class PretrainedReplayTests(unittest.TestCase):
             self.assertEqual(empty.shape, (0, 32, 32, 3))
             wrapper.sample.assert_not_called()
             weights.write_bytes(b"different authenticated fixture")
-            with patch("common.model.get_model", return_value=self.make_mock_wrapper()):
+            with patch("common.model_builder.get_model", return_value=self.make_mock_wrapper()):
                 changed = PretrainedReplayGenerator(path)
             self.assertNotEqual(generator.identity["weights_sha256"], changed.identity["weights_sha256"])
 
@@ -126,16 +126,16 @@ class PretrainedReplayTests(unittest.TestCase):
             save_config(config, path)
             wrapper = self.make_mock_wrapper()
             wrapper.network.dynamic_num_classes = True
-            with patch("common.model.get_model", return_value=wrapper), self.assertRaisesRegex(ValueError, "fixed class"):
+            with patch("common.model_builder.get_model", return_value=wrapper), self.assertRaisesRegex(ValueError, "fixed class"):
                 PretrainedReplayGenerator(path)
             config.continually_learn.class_order = [2, 2, 3]
             save_config(config, path)
-            with patch("common.model.get_model", return_value=self.make_mock_wrapper()), \
+            with patch("common.model_builder.get_model", return_value=self.make_mock_wrapper()), \
                  self.assertRaisesRegex(ValueError, "class_order"):
                 PretrainedReplayGenerator(path)
             config.continually_learn.class_order = None
             save_config(config, path)
-            with patch("common.model.get_model", return_value=self.make_mock_wrapper()):
+            with patch("common.model_builder.get_model", return_value=self.make_mock_wrapper()):
                 generator = PretrainedReplayGenerator(path)
             self.assertEqual(generator.class_ids, list(range(10)))
             with self.assertRaisesRegex(ValueError, "declared"):
@@ -155,14 +155,14 @@ class PretrainedReplayTests(unittest.TestCase):
                 config.continually_learn.class_order = order
                 save_config(config, path)
                 wrapper = self.make_mock_wrapper()
-                with self.subTest(order=order), patch("common.model.get_model", return_value=wrapper), \
+                with self.subTest(order=order), patch("common.model_builder.get_model", return_value=wrapper), \
                      self.assertRaisesRegex(ValueError, "class_order"):
                     PretrainedReplayGenerator(path)
                 wrapper.sample.assert_not_called()
                 wrapper.reset_seed.assert_not_called()
             config.continually_learn.class_order = list(range(10))
             save_config(config, path)
-            with patch("common.model.get_model", return_value=self.make_mock_wrapper()):
+            with patch("common.model_builder.get_model", return_value=self.make_mock_wrapper()):
                 generator = PretrainedReplayGenerator(path)
             self.assertEqual(generator.class_ids, list(range(10)))
 
@@ -177,7 +177,7 @@ class PretrainedReplayTests(unittest.TestCase):
             (root / "generator.weights.h5").write_bytes(b"weights fixture")
             save_config(config, path)
             wrapper = self.make_mock_wrapper()
-            with patch("common.model.get_model", return_value=wrapper):
+            with patch("common.model_builder.get_model", return_value=wrapper):
                 generator = PretrainedReplayGenerator(path)
             self.assertEqual(generator.class_ids, [2, 0, 3])
             self.assertEqual(generator.identity["class_ids"], [2, 0, 3])
@@ -204,14 +204,14 @@ class PretrainedReplayTests(unittest.TestCase):
                 config.dataset.indices = indices
                 save_config(config, path)
                 wrapper = self.make_mock_wrapper(num_classes=3)
-                with self.subTest(indices=indices), patch("common.model.get_model", return_value=wrapper), \
+                with self.subTest(indices=indices), patch("common.model_builder.get_model", return_value=wrapper), \
                      self.assertRaises(ValueError):
                     PretrainedReplayGenerator(path)
                 wrapper.sample.assert_not_called()
                 wrapper.reset_seed.assert_not_called()
             config.dataset.indices = [2, 0]
             save_config(config, path)
-            with patch("common.model.get_model", return_value=self.make_mock_wrapper(num_classes=3)):
+            with patch("common.model_builder.get_model", return_value=self.make_mock_wrapper(num_classes=3)):
                 generator = PretrainedReplayGenerator(path)
             self.assertEqual(generator.class_ids, [2, 0])
             images = generator.sample(np.asarray([2, 0]), batch_size=2, seed=83)

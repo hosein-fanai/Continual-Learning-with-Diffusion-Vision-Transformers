@@ -206,7 +206,7 @@ In direct mode, pass a conditional `VariationalAutoencoder` to
 mode, select `model.name="vae"`; `get_model` creates the VAE and expanding
 standalone classifier, while `get_datasets` supplies one-hot labels through the
 loader. The continual loop generates prior-class features before each task and
-routes both VAE training and evaluation through `common.train`.
+routes both VAE training and evaluation through `common.trainer`.
 
 The dataset loader must return one-hot labels, and `data_dim` must match the
 loaded image/feature width. `VAEClassifier` is intentionally unsupported in the

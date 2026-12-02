@@ -16,7 +16,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config
-from common.model import get_model
+from common.model_builder import get_model
 from common.runtime import derive_seed
 from semantic_consolidation.augmentation import acquisition_augmentation, consolidation_views
 from semantic_consolidation.tmcl_adapter import LayerModulationBank, TMCLDiTAdapter

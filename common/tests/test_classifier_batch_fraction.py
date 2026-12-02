@@ -10,7 +10,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.config import Config, DiffusionClassifierConfig, load_config, save_config
-from common.model import get_model
+from common.model_builder import get_model
 from common.tests import test_clean_classifier_training as fixtures
 from diffusion import DiffusionClassifier, DiffusionClassifierV2
 

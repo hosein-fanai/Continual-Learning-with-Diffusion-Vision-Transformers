@@ -24,9 +24,9 @@ import tensorflow as tf
 from autoencoder import VariationalAutoencoder
 from common.config import Config, load_config, save_config
 from common.current_task_teacher import make_current_task_teacher
-from common.model import get_model
+from common.model_builder import get_model
 from common.runtime import configure_runtime
-from common.train import main
+from common.trainer import main
 from diffusion import DiffusionClassifier, DiffusionClassifierV2, DiffusionModel, DiffusionTransformer
 
 

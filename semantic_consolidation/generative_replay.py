@@ -43,7 +43,7 @@ class PretrainedReplayGenerator:
 
         from common.config import load_config, normalize_training_task
         from common.dataloader import get_dataset_spec
-        from common.model import get_model
+        from common.model_builder import get_model
         from diffusion import DiffusionModel
 
 

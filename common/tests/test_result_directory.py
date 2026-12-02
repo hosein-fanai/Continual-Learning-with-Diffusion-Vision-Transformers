@@ -14,7 +14,7 @@ import tensorflow as tf
 
 from common.config import Config
 from common.result_directory import reserve_result_directory
-from common.train import report, train_model
+from common.trainer import report, train_model
 
 
 class _FixedClock:

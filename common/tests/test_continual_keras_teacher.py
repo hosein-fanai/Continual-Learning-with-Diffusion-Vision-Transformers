@@ -11,7 +11,7 @@ import numpy as np
 import tensorflow as tf
 
 from common.learner import _run_continual_tasks
-from common.model import get_model
+from common.model_builder import get_model
 from common.runtime import configure_runtime
 from diffusion import DiTClassifier, DiffusionClassifier
 
