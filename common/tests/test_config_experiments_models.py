@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
 import tensorflow as tf
 
-from common.config import Config
+from common.config import Config, load_config, save_config
 from common.dataloader import _resolve_dataset_options
 from common.model_builder import get_model
 from common.runtime import configure_runtime
@@ -162,10 +164,12 @@ class ConfigExperimentModelTests(unittest.TestCase):
         config = self._config("dit_clf_v2")
         config.model.name = None
         config.model.diffusion_classifier_v2.clf_loss_coef = 0.37
+        config.model.diffusion_classifier_v2.force_test_image_loss = False
         model = get_model(config)
         self.assertIs(type(model), DiffusionClassifierV2)
         self.assertEqual(model.network.dim, 32)
         self.assertAlmostEqual(model.clf_loss_coef, 0.37)
+        self.assertFalse(model.force_test_image_loss)
 
     def test_omitted_family_honors_generic_model_and_wrapper_options(self) -> None:
         """Explicit generic constructor mappings override typed values for implicit DiT."""
@@ -178,7 +182,8 @@ class ConfigExperimentModelTests(unittest.TestCase):
             "clf_vit_block_mlp_ratio": 1., "timesteps": 8
         }
         config.model.wrapper_kwargs = {
-            "use_ema": False, "test_steps": 2, "preprocess_type": "min-max", "clf_loss_coef": 0.25
+            "use_ema": False, "test_steps": 2, "preprocess_type": "min-max", "clf_loss_coef": 0.25, 
+            "force_test_image_loss": False
         }
         before = deepcopy((config.model.kwargs, config.model.wrapper_kwargs))
         model = get_model(config)
@@ -187,7 +192,30 @@ class ConfigExperimentModelTests(unittest.TestCase):
         self.assertFalse(model.use_ema)
         self.assertEqual(model.preprocess_type, "min-max")
         self.assertAlmostEqual(model.clf_loss_coef, 0.25)
+        self.assertFalse(model.force_test_image_loss)
         self.assertEqual((config.model.kwargs, config.model.wrapper_kwargs), before)
+
+    def test_reconstruction_metric_controls_round_trip_in_all_typed_wrapper_sections(self) -> None:
+        """Retain the complete opt-in metric recipe in both YAML formats for every wrapper."""
+
+        options = {
+            "fid_loss_coef": 0.01, "kid_loss_coef": 0.02, "force_test_image_loss": False, 
+            "force_test_fid": True, "force_test_kid": True, "use_test_precision": True, "use_test_recall": True, 
+            "use_test_conditional_label_consistency": True, "use_test_tstr": True, 
+            "image_metric_feature_extractor_path": "feature_model.keras", 
+            "image_metric_classifier_path": "real_classifier.keras", "tstr_classifier_path": "synthetic_classifier.keras"
+        }
+        wrappers = ("diffusion_model", "diffusion_classifier", "diffusion_classifier_v2")
+        config = Config(model={wrapper: options for wrapper in wrappers})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            for shorten in (False, True):
+                save_config(config, path, shorten=shorten)
+                restored = load_config(path)
+                for wrapper in wrappers:
+                    with self.subTest(wrapper=wrapper, shorten=shorten):
+                        kwargs = getattr(restored.model, wrapper).kwargs()
+                        self.assertEqual({key: kwargs[key] for key in options}, options)
 
     def test_omitted_family_keeps_legacy_defaults_without_overrides(self) -> None:
         """The legacy classifier flag still selects the corresponding typed DiT family."""

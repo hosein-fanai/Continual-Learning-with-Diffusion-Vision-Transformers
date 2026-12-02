@@ -2917,6 +2917,8 @@ class DiffusionClassifier(DiffusionModel):
         """Evaluate diffusion plus unconditional clean or capped-image classification.
 
         Diffusion metrics use noisified inputs and the configured test CFG scale.
+        The denoiser applies the base wrapper's validation switches to its reconstructed
+        images. The reported joint loss also includes classifier objectives.
         Classifier metrics call ``predict_class`` with null labels on every row.
         Images are clean at timestep zero unless noisy inputs and an explicit
         classifier test cap select bounded noising. Training masks do not
@@ -2984,7 +2986,7 @@ class DiffusionClassifier(DiffusionModel):
             teacher_noise_mask=teacher_noise_mask, 
             # kl_train_type="cond", 
             # ctr_train_type="cond", 
-            use_image_loss=True, 
+            use_image_loss=self.force_test_image_loss or self.use_image_loss, 
             training=False
         )
 
@@ -3042,7 +3044,9 @@ class DiffusionClassifier(DiffusionModel):
             ctr_preds=ctr_preds1, 
             classes=classes, 
             cond_labels=cond_labels, 
-            use_image_loss=True
+            use_image_loss=self.force_test_image_loss or self.use_image_loss, 
+            use_total_loss=True, 
+            evaluation=True
         )
         # Scope token metrics only when the classifier regularizer objective is active. Scope
         # distillation metrics only when the independent teacher objective is active.

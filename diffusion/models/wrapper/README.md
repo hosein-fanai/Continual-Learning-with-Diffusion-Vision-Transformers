@@ -176,8 +176,8 @@ Important constructor controls are:
   runs an unconditional pass and applies CFG;
 - `test_cfg_scale`: evaluation/sampling guidance;
 - `test_steps` and `test_eta`: default sampler discretization/stochasticity;
-- `noise_loss_coef`, `noise_distil_loss_coef`, `image_loss_coef`, `kl_loss_coef`,
-  `ctr_loss_coef`: loss
+- `noise_loss_coef`, `noise_distil_loss_coef`, `image_loss_coef`, `fid_loss_coef`,
+  `kid_loss_coef`, `kl_loss_coef`, `ctr_loss_coef`: loss
   multipliers; a zero auxiliary coefficient disables that objective;
 - `show_separate_noise_losses=False`: keep the usual `noise_loss` progress
   metric. When true, rename it to `total_noise_loss` and also show
@@ -195,6 +195,62 @@ Important constructor controls are:
   `tf.data.Dataset` through `prep_inputs_map` in the CPU input pipeline;
 - `swap_noise_image=True`: trains a direct noisy-`x_t` prediction and makes
   `sample` use the network's KL-enabled flatten bottleneck via `sample_vae`.
+
+### Reconstruction losses and evaluation metrics
+
+The generator can compare each minibatch of clean images with the images it
+reconstructs in one denoising step. Positive `fid_loss_coef` and `kid_loss_coef`
+add the corresponding batch feature distances to the training loss. The logged
+`fid_loss` and `kid_loss` values are the distances before weighting. Epoch logs
+average batch measurements by their contributing examples. Use a consistent
+batch size when comparing these values across runs. FID and KID need at least
+two examples in a batch. Precision and recall need four. Smaller batches carry
+zero weight for those metrics, and the log shows `NaN` until a batch qualifies.
+KID can be negative.
+Each reconstruction shares a source with one real image, so the usual
+unbiasedness result for independent KID populations does not apply. For a
+distribution score on a single pooled population of reverse-diffusion samples, use the continual
+learner's [generated replay evaluation](../../../common/README.md#continual-learning).
+
+| Metric | Training coefficient | Include in evaluation with a zero coefficient |
+| --- | --- | --- |
+| `image_loss` | `image_loss_coef` | `force_test_image_loss=True` by default |
+| `fid_loss` | `fid_loss_coef` | `force_test_fid=True` |
+| `kid_loss` | `kid_loss_coef` | `force_test_kid=True` |
+
+The three coefficients default to zero. Evaluation can also report `precision`,
+`recall`, `conditional_label_consistency` and `tstr`. Enable each with the
+corresponding `use_test_*` flag. The default for all four is false. Keras adds
+`val_` to the evaluation names in a fit history.
+
+For example, this model section adds KID to training and measures precision
+and recall during validation using a saved feature extractor.
+
+```yaml
+model:
+  name: diffusion_transformer
+  wrapper_name: diffusion_model
+  diffusion_model:
+    kid_loss_coef: 0.01
+    use_test_precision: true
+    use_test_recall: true
+    image_metric_feature_extractor_path: /path/to/feature_model.keras
+```
+
+The same options apply under `diffusion_classifier` and
+`diffusion_classifier_v2` for their generator phases. A custom Keras extractor
+receives images in external pixel coordinates and returns one feature vector
+per image. The default extractor uses ImageNet InceptionV3 pooled features.
+Using another representation changes the scale and interpretation of both distances.
+
+For `use_test_conditional_label_consistency`, set `image_metric_classifier_path`
+to an independent classifier trained on real images. Its input preprocessing
+must accept external pixels and its output columns must follow the wrapper's
+unshifted class order. For `use_test_tstr`, set `tstr_classifier_path` to a
+separate classifier already trained exclusively on labeled synthetic images
+from the generator checkpoint being assessed. Evaluation scores its predictions
+on the clean real images. Reusing the same classifier and real cohort across
+epochs measures the same TSTR model each time.
 
 ### VAE sampling topology
 

@@ -56,7 +56,10 @@ def generated_sample_variation(
     samples: np.ndarray, 
     labels: np.ndarray, 
     batch_size: int = 128, 
-    value_range: float = 1.0
+    value_range: float = 1.0, 
+    mean_image_std: bool = True, 
+    mean_pixel_std: bool = True, 
+    within_class_pixel_std: bool = True
 ) -> dict[str, int | float | None]:
     """Measure contrast and diversity over a complete generated candidate pool.
 
@@ -79,6 +82,9 @@ def generated_sample_variation(
             explicitly signed [-1,1] arrays.
             Use 1 to report native units. Values outside the range are retained.
             Defaults to ``1.0``.
+        mean_image_std (bool): Compute within-image contrast.
+        mean_pixel_std (bool): Compute variation across images at each coordinate.
+        within_class_pixel_std (bool): Compute variation within each conditioning class.
 
     Returns:
         dict[str, int | float | None]: Python integer sample and class counts, ``mean_image_std`` (mean within-image standard
@@ -120,18 +126,18 @@ def generated_sample_variation(
         raise ValueError("each sample must contain at least one image coordinate")
 
     sample_count = len(samples)
-    classes, class_indices = np.unique(labels, return_inverse=True)
+    classes, class_indices, counts = np.unique(labels, return_inverse=True, return_counts=True)
     class_count = len(classes)
     result: dict[str, int | float | None] = {
         "sample_count": sample_count, 
         "class_count": class_count, 
-        "mean_image_std": None, 
-        "mean_pixel_std": None, 
-        "within_class_pixel_std": None, 
-        "eligible_class_count": 0
+        "eligible_class_count": int(np.count_nonzero(counts >= 2))
     }
+    enabled = {"mean_image_std": mean_image_std, "mean_pixel_std": mean_pixel_std, 
+               "within_class_pixel_std": within_class_pixel_std}
+    result.update({name: None for name, requested in enabled.items() if requested})
     # An empty candidate pool reports missing measurements instead of invented zeros.
-    if not sample_count:
+    if not sample_count or not any(enabled.values()):
         return result
 
     global_moments = None
@@ -145,25 +151,33 @@ def generated_sample_variation(
         # Reject numerical corruption instead of exporting plausible partial statistics.
         if not np.all(np.isfinite(chunk)):
             raise ValueError("samples must contain only finite values")
-        image_std_sum += float(np.sum(np.std(chunk, axis=1, ddof=0)))
-        global_moments = _merge_chunk_moments(global_moments, chunk)
-        chunk_classes = class_indices[start:stop]
-        for class_index in np.unique(chunk_classes):
-            class_moments[class_index] = _merge_chunk_moments(
-                class_moments[class_index], chunk[chunk_classes == class_index]
-            )
+        # Each requested statistic maintains only its own accumulator.
+        if mean_image_std:
+            image_std_sum += float(np.sum(np.std(chunk, axis=1, ddof=0)))
+        # Global pixel variation needs one moment vector for the entire pool.
+        if mean_pixel_std:
+            global_moments = _merge_chunk_moments(global_moments, chunk)
+        # Classwise pixel variation needs independent moment vectors for repeated labels.
+        if within_class_pixel_std:
+            chunk_classes = class_indices[start:stop]
+            for class_index in np.unique(chunk_classes):
+                class_moments[class_index] = _merge_chunk_moments(
+                    class_moments[class_index], chunk[chunk_classes == class_index]
+                )
 
-    # A positive pool and chunk size guarantee at least one accumulated chunk.
-    count, _, m2 = global_moments
-    result["mean_image_std"] = image_std_sum / sample_count / value_range
-    result["mean_pixel_std"] = float(np.mean(np.sqrt(m2 / count))) / value_range
-    within_class_values = [
-        float(np.mean(np.sqrt(moments[2] / moments[0]))) / value_range
-        for moments in class_moments
-        if moments is not None and moments[0] >= 2
-    ]
-    result["eligible_class_count"] = len(within_class_values)
+    # Normalize each requested statistic in its reported units.
+    if mean_image_std:
+        result["mean_image_std"] = image_std_sum / sample_count / value_range
+    # Any populated global accumulator covers the entire candidate pool.
+    if global_moments is not None:
+        count, _, m2 = global_moments
+        result["mean_pixel_std"] = float(np.mean(np.sqrt(m2 / count))) / value_range
     # Only classes with multiple samples contribute to within-class variation.
-    if within_class_values:
+    if within_class_pixel_std and result["eligible_class_count"]:
+        within_class_values = [
+            float(np.mean(np.sqrt(moments[2] / moments[0]))) / value_range
+            for moments in class_moments
+            if moments is not None and moments[0] >= 2
+        ]
         result["within_class_pixel_std"] = float(np.mean(within_class_values))
     return result

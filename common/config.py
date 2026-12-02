@@ -1279,6 +1279,10 @@ class DiffusionModelConfig(KwargsMixin):
             change optimization. Defaults to ``False``.
         image_loss_coef (float): Multiplier for reconstructed-image loss; 0 disables it
             during normal training. Defaults to ``0.0``.
+        fid_loss_coef (float): Weight of the minibatch Fréchet feature distance between
+            clean images and their denoised reconstructions. Defaults to ``0.0``.
+        kid_loss_coef (float): Weight of the minibatch cubic-kernel feature discrepancy
+            between clean images and their denoised reconstructions. Defaults to ``0.0``.
         kl_loss_coef (float): Multiplier for variational reshaper KL loss; 0 disables it.
             Defaults to ``0.0``.
         ctr_loss_coef (float): Multiplier for auxiliary class-token regularizer loss; 0
@@ -1288,6 +1292,29 @@ class DiffusionModelConfig(KwargsMixin):
         ctr_train_type (str): ``"cond"`` or ``"uncond"`` source for auxiliary regularizer
             predictions. ``"uncond"`` requires a non-None ``train_cfg_scale``. Defaults to
             ``'cond'``.
+        force_test_image_loss (bool): Report reconstruction loss during evaluation even
+            with a zero training coefficient. Defaults to ``True``.
+        force_test_fid (bool): Report Fréchet feature distance during evaluation even
+            with a zero training coefficient. Defaults to ``False``.
+        force_test_kid (bool): Report cubic-kernel feature discrepancy during evaluation
+            even with a zero training coefficient. Defaults to ``False``.
+        use_test_precision (bool): Measure coverage of reconstructed features by the
+            real feature manifold during evaluation. Defaults to ``False``.
+        use_test_recall (bool): Measure coverage of real features by the reconstructed
+            feature manifold during evaluation. Defaults to ``False``.
+        use_test_conditional_label_consistency (bool): Score the intended class of
+            reconstructed images with an independent classifier. Defaults to ``False``.
+        use_test_tstr (bool): Evaluate accuracy on real labeled images using a classifier
+            trained on synthetic images. Defaults to ``False``.
+        image_metric_feature_extractor_path (str | None): Path to a frozen Keras model
+            mapping external pixel values to feature vectors. None uses pretrained
+            ImageNet InceptionV3 for enabled feature metrics. Defaults to ``None``.
+        image_metric_classifier_path (str | None): Path to the independent Keras classifier
+            for conditional label consistency. It consumes external pixel values and
+            predicts classes in the wrapper's unshifted target order. Defaults to ``None``.
+        tstr_classifier_path (str | None): Path to a Keras classifier already trained
+            exclusively on synthetic samples from the generator being evaluated.
+            Evaluation scores it on held-out real images. Defaults to ``None``.
         train_noisified_min_timesteps (int): Inclusive lower timestep bound used when
             preparing ordinary training batches. A zero-width interval at zero yields clean
             images. Defaults to ``0``.
@@ -1361,10 +1388,22 @@ class DiffusionModelConfig(KwargsMixin):
     noise_distil_loss_coef: float = 0.0
     show_separate_noise_losses: bool = False
     image_loss_coef: float = 0.0
+    fid_loss_coef: float = field(default=0.0, kw_only=True)
+    kid_loss_coef: float = field(default=0.0, kw_only=True)
     kl_loss_coef: float = 0.0
     ctr_loss_coef: float = 0.0
     kl_train_type: str = "cond"
     ctr_train_type: str = "cond"
+    force_test_image_loss: bool = field(default=True, kw_only=True)
+    force_test_fid: bool = field(default=False, kw_only=True)
+    force_test_kid: bool = field(default=False, kw_only=True)
+    use_test_precision: bool = field(default=False, kw_only=True)
+    use_test_recall: bool = field(default=False, kw_only=True)
+    use_test_conditional_label_consistency: bool = field(default=False, kw_only=True)
+    use_test_tstr: bool = field(default=False, kw_only=True)
+    image_metric_feature_extractor_path: str | None = field(default=None, kw_only=True)
+    image_metric_classifier_path: str | None = field(default=None, kw_only=True)
+    tstr_classifier_path: str | None = field(default=None, kw_only=True)
     train_noisified_min_timesteps: int = 0
     train_noisified_max_timesteps: int | None = -1
     test_noisified_min_timesteps: int = 0
@@ -2169,6 +2208,32 @@ class ContinuallyLearnConfig(KwargsMixin):
         replay_cache_mode (str): 'off' generates without cache I/O; 'read' requires a
             matching archive; 'write' generates and stores candidates; 'read_write' reuses a
             matching archive or generates and stores one. Defaults to ``'off'``.
+        replay_mean_image_std (bool | None): Mean contrast within each generated image.
+            None preserves legacy verbose/semantic diagnostics. Explicit booleans apply even in quiet runs.
+        replay_mean_pixel_std (bool): Mean coordinate-wise deviation across generated images. Defaults to ``False``.
+        replay_within_class_pixel_std (bool): Mean coordinate-wise deviation within conditioning classes. Defaults to ``False``.
+        replay_fid (bool): Fréchet distance between real and generated features.
+            Defaults to ``False``.
+        replay_kid (bool): Unbiased cubic-kernel MMD between real and generated features.
+            Defaults to ``False``.
+        replay_precision (bool): Fraction of generated features covered by the real feature manifold.
+            Defaults to ``False``.
+        replay_recall (bool): Fraction of real features covered by the generated feature manifold.
+            Defaults to ``False``.
+        replay_conditional_label_consistency (bool): Agreement with requested labels using an independent saved classifier.
+            Defaults to ``False``.
+        replay_tstr (bool): Accuracy on held-out real data of a fresh classifier trained on generated candidates.
+            Defaults to ``False``.
+        replay_metric_feature_extractor_path (str | None): Optional saved Keras feature model on loader values. None selects ImageNet InceptionV3.
+            Defaults to ``None``.
+        replay_metric_classifier_path (str | None): Saved independent Keras classifier on loader values with original dataset-ID columns.
+            Defaults to ``None``.
+        replay_metric_max_samples (int): Maximum rows per population for the optional common.metrics evaluations.
+            Defaults to ``512``.
+        replay_metric_tstr_epochs (int): Synthetic-only epochs for each fresh TSTR classifier.
+            Defaults to ``10``.
+        replay_metrics_csv_path (str | None): Optional CSV destination for generated replay metrics. Overrides the default reporting.save_csv destination.
+            Defaults to ``None``.
         mechanistic_metrics (bool): Compute optional teacher calibration and replay
             consistency/coverage/diversity/drift outcomes per task. Defaults to ``False``.
         mechanistic_max_samples (int): Positive cap on quadratic diversity work. Defaults to
@@ -2271,6 +2336,20 @@ class ContinuallyLearnConfig(KwargsMixin):
     replay_surprise_weight: float = 0.5
     replay_cache_dir: str | None = None
     replay_cache_mode: str = "off"
+    replay_mean_image_std: bool | None = field(default=None, kw_only=True)
+    replay_mean_pixel_std: bool = field(default=False, kw_only=True)
+    replay_within_class_pixel_std: bool = field(default=False, kw_only=True)
+    replay_fid: bool = field(default=False, kw_only=True)
+    replay_kid: bool = field(default=False, kw_only=True)
+    replay_precision: bool = field(default=False, kw_only=True)
+    replay_recall: bool = field(default=False, kw_only=True)
+    replay_conditional_label_consistency: bool = field(default=False, kw_only=True)
+    replay_tstr: bool = field(default=False, kw_only=True)
+    replay_metric_feature_extractor_path: str | None = field(default=None, kw_only=True)
+    replay_metric_classifier_path: str | None = field(default=None, kw_only=True)
+    replay_metric_max_samples: int = field(default=512, kw_only=True)
+    replay_metric_tstr_epochs: int = field(default=10, kw_only=True)
+    replay_metrics_csv_path: str | None = field(default=None, kw_only=True)
     mechanistic_metrics: bool = False
     mechanistic_max_samples: int = 512
     use_generative_model_classifier: bool = False

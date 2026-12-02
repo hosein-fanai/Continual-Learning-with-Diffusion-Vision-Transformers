@@ -919,6 +919,37 @@ def _write_csv(
     temporary_path.replace(path)
 
 
+def replay_metric_history(task_resources: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
+    """Return one generated-replay measurement record per task, including legacy checkpoints."""
+
+    history = []
+    for resource in task_resources:
+        replay = resource.get("replay", {})
+        history.append(dict(replay.get("metrics", replay.get("variation", {}))))
+    return history
+
+
+def write_replay_metrics_csv(history: Sequence[Mapping[str, object]], path: str | Path) -> Path:
+    """Write enabled replay measurements with one row per zero-based task index.
+
+    Absent measurements have empty cells. Structured values use JSON, including
+    metadata that identifies the evaluator and reference population.
+    """
+
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    rows = []
+    columns = ["task_index", *sorted({key for metrics in history for key in metrics})]
+    for task_index, metrics in enumerate(history):
+        row = {"task_index": task_index}
+        for key, value in metrics.items():
+            value = _python_value(value)
+            row[key] = _json_cell(value) if isinstance(value, (Mapping, list, tuple)) else value
+        rows.append(row)
+    _write_csv(destination, columns, rows)
+    return destination
+
+
 def _epoch_rows(
     details: Mapping[str, object], 
     groups: Sequence[Sequence[object]]
@@ -1271,7 +1302,7 @@ def write_continual_csv_artifacts(
     output_dir: str | Path, 
     metadata: Mapping[str, object] | None = None
 ) -> dict[str, Path]:
-    """Write the five stable long-form CSV artifacts for a continual run.
+    """Write the five long-form continual tables and the optional replay table.
 
     Missing optional sources still produce parseable header-only files. Each file
     is replaced independently through a temporary sibling; existing report files
@@ -1292,6 +1323,8 @@ def write_continual_csv_artifacts(
         ``<name>.csv`` paths. Epoch/task tables hold scalar observations, the matrix
         table holds individual cells, schedule rows describe original labels, and
         summary rows hold final metrics plus the matrix inventory and task count.
+        Current learner details additionally produce ``replay_metrics.csv``.
+        An explicit replay CSV path is written by the learner itself.
 
     Raises:
         OSError: If directories or CSV files cannot be created, written, or replaced."""
@@ -1347,6 +1380,14 @@ def write_continual_csv_artifacts(
         _summary_rows(details, metadata)
     )
 
+    # Older result bundles do not include a replay measurement history.
+    if "task_replay_metrics" in details:
+        saved_path = details.get("replay_metrics_csv_path")
+        replay_path = output_path / "replay_metrics.csv" if saved_path is None else Path(saved_path)
+        # A standalone report can export returned measurements or recreate a missing artifact.
+        if saved_path is None or not replay_path.is_file():
+            write_replay_metrics_csv(details["task_replay_metrics"], replay_path)
+        paths["replay_metrics"] = replay_path
     return paths
 
 
@@ -1589,6 +1630,8 @@ def write_continual_tensorboard_summaries(
 
 
 __all__ = [
+    "replay_metric_history", 
+    "write_replay_metrics_csv", 
     "write_continual_csv_artifacts", 
     "write_continual_tensorboard_summaries"
 ]

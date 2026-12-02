@@ -224,27 +224,6 @@ class ImageGenerator(callbacks.Callback):
         # Append a separator only to a nonempty artifact prefix.
         self.artifact_prefix = normalized + "_" if normalized else ""
 
-    def get_config(self) -> dict[str, object]:
-        """Return behavior-defining callback options for recovery fingerprints.
-
-        Returns:
-            dict[str, object]: Sampling frequency, display/GIF options and the
-            initial seed. Filesystem paths and mutable task prefixes are excluded.
-
-        Raises:
-            None: Reading the callback's stored scalar options does not sample,
-                create files or modify the callback.
-        """
-
-        return {
-            "add_null_label": self.add_null_label, 
-            "show_images": self.show_images, 
-            "save_gifs": self.save_gifs, 
-            "frequency": self.frequency, 
-            "verbose": self.verbose, 
-            "seed": self.base_seed
-        }
-
     def on_epoch_end(
         self, 
         epoch: int, 
@@ -286,11 +265,11 @@ class ImageGenerator(callbacks.Callback):
         # Associate the sampler's reverse-step output with its triggering epoch.
         if self.verbose:
             print(
-                f"Generating epoch {epoch + 1} "
-                f"images on {self.model.test_network_name}", 
+                f"Generating epoch-{epoch + 1} "
+                f"images on {self.model.test_network_name}:", 
                 flush=True
             )
-        
+
         sample_kwargs = {
             "network_name": self.model.test_network_name, 
             "add_null_label": self.add_null_label, 
@@ -351,6 +330,27 @@ class ImageGenerator(callbacks.Callback):
                 has_null_label=has_null_label, 
                 value_range=(0, 255)
             )
+
+    def get_config(self) -> dict[str, object]:
+        """Return behavior-defining callback options for recovery fingerprints.
+
+        Returns:
+            dict[str, object]: Sampling frequency, display/GIF options and the
+            initial seed. Filesystem paths and mutable task prefixes are excluded.
+
+        Raises:
+            None: Reading the callback's stored scalar options does not sample,
+                create files or modify the callback.
+        """
+
+        return {
+            "add_null_label": self.add_null_label, 
+            "show_images": self.show_images, 
+            "save_gifs": self.save_gifs, 
+            "frequency": self.frequency, 
+            "verbose": self.verbose, 
+            "seed": self.base_seed
+        }
 
 
 # Bind the default callback and prepare its artifact prefix without sampling.

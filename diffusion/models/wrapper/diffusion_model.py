@@ -59,6 +59,7 @@ from autoencoder.variational_autoencoder import VariationalAutoencoder
 
 from diffusion import TeacherName
 from diffusion.callbacks.batch_loss_plateau import BatchLossPlateau
+from diffusion.metrics.reconstruction_image_metrics import ReconstructionImageMetrics
 from diffusion.models.transformer.diffusion_transformer import DiffusionTransformer
 from diffusion.models.transformer.di_t_decoder import DiTDecoder
 from diffusion.layers.embedding.base_embedding import BaseEmbedding
@@ -151,10 +152,22 @@ class DiffusionModel(ArgumentSaverModel):
         show_separate_noise_losses: bool = False, 
         noise_distil_loss_coef: float = 0., 
         image_loss_coef: float = 0., 
+        fid_loss_coef: float = 0., 
+        kid_loss_coef: float = 0., 
         kl_loss_coef: float = 0., 
         ctr_loss_coef: float = 0., 
         kl_train_type: TrainType = "cond", 
         ctr_train_type: TrainType = "cond", 
+        force_test_image_loss: bool = True, 
+        force_test_fid: bool = False, 
+        force_test_kid: bool = False, 
+        use_test_precision: bool = False, 
+        use_test_recall: bool = False, 
+        use_test_conditional_label_consistency: bool = False, 
+        use_test_tstr: bool = False, 
+        image_metric_feature_extractor_path: str | None = None, 
+        image_metric_classifier_path: str | None = None, 
+        tstr_classifier_path: str | None = None, 
         train_noisified_min_timesteps: int = 0, 
         train_noisified_max_timesteps: int | None = -1, 
         test_noisified_min_timesteps: int = 0, 
@@ -284,6 +297,10 @@ class DiffusionModel(ArgumentSaverModel):
             image_loss_coef (float): Multiplier for reconstructed-image loss; 0
                 disables it during normal training.
                 Defaults to ``0.0``.
+            fid_loss_coef (float): Weight of the minibatch Fréchet feature distance between
+                clean images and their one-step reconstructions. Defaults to zero.
+            kid_loss_coef (float): Weight of the minibatch cubic-kernel MMD estimate on
+                the same two populations. Defaults to zero.
             kl_loss_coef (float): Multiplier for variational reshaper KL loss; 0
                 disables it.
                 Defaults to ``0.0``.
@@ -297,6 +314,23 @@ class DiffusionModel(ArgumentSaverModel):
                 auxiliary regularizer predictions.  ``"uncond"`` requires a
                 non-None ``train_cfg_scale``.
                 Defaults to ``'cond'``.
+            force_test_image_loss (bool): Also report image loss during validation when
+                its coefficient is zero. Defaults to True for existing validation histories.
+            force_test_fid (bool): Also evaluate FID with a zero coefficient.
+            force_test_kid (bool): Also evaluate KID with a zero coefficient.
+            use_test_precision (bool): Report reconstruction feature-manifold precision.
+            use_test_recall (bool): Report reconstruction feature-manifold recall.
+            use_test_conditional_label_consistency (bool): Compare the requested classes
+                with an independent classifier's predictions on reconstructed images.
+            use_test_tstr (bool): Score a synthetic-only classifier on real validation images.
+                All new validation statistics default to False.
+            image_metric_feature_extractor_path (str | None): Saved Keras feature model
+                on external pixels. None uses pooled ImageNet InceptionV3 for feature metrics.
+            image_metric_classifier_path (str | None): Independent frozen Keras classifier
+                for label consistency. Output columns follow unshifted wrapper class IDs.
+            tstr_classifier_path (str | None): Keras classifier already trained exclusively
+                on synthetic images from the generator being evaluated. It accepts external
+                pixels and uses the same class columns. Test steps only score this probe.
             train_noisified_min_timesteps (int): Inclusive lower bound used by
                 :meth:`fit`; default 0.
                 Defaults to ``0``.
@@ -448,6 +482,14 @@ class DiffusionModel(ArgumentSaverModel):
             self.image_loss_coef, 
             dtype=stable_dtype
         )
+        self.fid_loss_coef = tf.constant(
+            self.fid_loss_coef, 
+            dtype=stable_dtype
+        )
+        self.kid_loss_coef = tf.constant(
+            self.kid_loss_coef, 
+            dtype=stable_dtype
+        )
         self.kl_loss_coef = tf.constant(
             self.kl_loss_coef, 
             dtype=stable_dtype
@@ -461,6 +503,8 @@ class DiffusionModel(ArgumentSaverModel):
             dtype=stable_dtype
         )
         self.use_image_loss = bool(self.image_loss_coef > 0.)
+        self.use_fid_loss = bool(self.fid_loss_coef > 0.)
+        self.use_kid_loss = bool(self.kid_loss_coef > 0.)
         self.train_noisified_max_timesteps = 0 if self.train_noisified_max_timesteps is None \
                                             else self.train_noisified_max_timesteps
         self.train_noisified_max_timesteps = self.timesteps if self.train_noisified_max_timesteps == -1 \
@@ -472,6 +516,7 @@ class DiffusionModel(ArgumentSaverModel):
         self.map_num_parallel_calls = tf.data.AUTOTUNE if self.map_num_parallel_calls is None \
                                     else int(self.map_num_parallel_calls)
         self.seed = effective_seed(None, seed=self.seed)
+        
         self._random_streams = {
             name: SeedStream(
                 derive_seed(self.seed, "diffusion", name), 
@@ -479,7 +524,24 @@ class DiffusionModel(ArgumentSaverModel):
             )
             for name in ("timesteps", "noise", "cfg", "sampling")
         }
-
+        self._train_image_metrics = tuple(name for name, enabled in (
+            ("fid", self.use_fid_loss), 
+            ("kid", self.use_kid_loss)
+        ) if enabled)
+        self._test_image_metrics = tuple(name for name, enabled in (
+            ("fid", self.use_fid_loss or self.force_test_fid), 
+            ("kid", self.use_kid_loss or self.force_test_kid), 
+            ("precision", self.use_test_precision), 
+            ("recall", self.use_test_recall), 
+            ("conditional_label_consistency", self.use_test_conditional_label_consistency), 
+            ("tstr", self.use_test_tstr)
+        ) if enabled)
+        self._image_evaluator = ReconstructionImageMetrics(
+            self._test_image_metrics, 
+            self.image_metric_feature_extractor_path, 
+            self.image_metric_classifier_path, 
+            self.tstr_classifier_path
+        ) if self._test_image_metrics else None
         self._preprocess_training = None
         self._map_preprocess_without_teacher = bool(self.map_preprocess)
 
@@ -1381,6 +1443,13 @@ class DiffusionModel(ArgumentSaverModel):
             dtype=stable_dtype, 
             name="image_loss"
         )
+        self._image_metric_trackers = {
+            key: metrics.Mean(
+                dtype=stable_dtype, 
+                name=f"{key}_loss" if key in ("fid", "kid") else key
+            )
+            for key in self._test_image_metrics
+        }
         self.kl_loss_tracker = metrics.Mean(
             dtype=stable_dtype, 
             name="kl_loss"
@@ -1852,8 +1921,16 @@ class DiffusionModel(ArgumentSaverModel):
             noise_loss_coef=options.get("noise_loss_coef", 1.) or 1., 
             noise_distil_loss_coef=0., 
             image_loss_coef=0., 
+            fid_loss_coef=0., 
+            kid_loss_coef=0., 
             kl_loss_coef=0., 
             ctr_loss_coef=0., 
+            force_test_fid=False, 
+            force_test_kid=False, 
+            use_test_precision=False, 
+            use_test_recall=False, 
+            use_test_conditional_label_consistency=False, 
+            use_test_tstr=False, 
             seen_classes=dict(getattr(
                 network, 
                 "_diffusion_seen_classes", 
@@ -2039,9 +2116,9 @@ class DiffusionModel(ArgumentSaverModel):
     def _refresh_jit_support(self) -> None:
         """Set supports_jit from the active resizing and vocabulary configuration.
 
-        Disables automatic JIT eligibility for unsupported online image/positional
-        interpolation and dynamic class mapping, whose runtime assertions must remain
-        effective. Reads layer metadata and changes only the wrapper's supports_jit flag.
+        Disables automatic JIT eligibility for unsupported image/positional
+        interpolation, dynamic class mapping, and external image metrics that
+        check feature alignment and class IDs at runtime.
 
         Args:
             None.
@@ -2066,11 +2143,12 @@ class DiffusionModel(ArgumentSaverModel):
             and layer.pos_interpolation_method not in ("nearest", "bilinear")
             for layer in self.network._flatten_layers()
         )
-        # XLA drops the runtime unknown-label assertion in _map_classes.
+        # XLA drops assertions on class IDs and evaluator inputs. Inception also uses antialiased resizing.
         self.supports_jit = (
             (not online_resize or supported_resize) 
             and not positional_resize
             and not self.network.dynamic_num_classes
+            and not self._test_image_metrics
         )
 
     def _remap_teacher_conditions(
@@ -2567,6 +2645,7 @@ class DiffusionModel(ArgumentSaverModel):
             self.uncond_noise_loss_tracker, 
             self.noise_distil_loss_tracker, 
             self.image_loss_tracker, 
+            *self._image_metric_trackers.values(), 
             self.kl_loss_tracker, 
             self.ctr_loss_tracker, 
             self.ctr_accuracy_tracker
@@ -3076,8 +3155,8 @@ class DiffusionModel(ArgumentSaverModel):
                 prediction and mask when ``map_preprocess=True``.
 
         Returns:
-            dict[str, tf.Tensor]: Running evaluation metrics.  Image loss is
-            explicitly evaluated even when its training coefficient is zero.
+            dict[str, tf.Tensor]: Running evaluation metrics. Image loss is included
+            when weighted or explicitly forced. Other image metrics follow their controls.
 
         Raises:
             No independent input validator runs here. Errors from input preparation, teacher/network
@@ -3122,7 +3201,7 @@ class DiffusionModel(ArgumentSaverModel):
             cfg_scale=self.test_cfg_scale, 
             teacher_noises_pred=teacher_noises_pred, 
             teacher_noise_mask=teacher_noise_mask, 
-            use_image_loss=True, 
+            use_image_loss=self.force_test_image_loss or self.use_image_loss, 
             training=False
         )
         (loss, noise_loss, cond_noise_loss, 
@@ -3143,7 +3222,8 @@ class DiffusionModel(ArgumentSaverModel):
             ctr_preds=ctr_preds, 
             classes=classes, 
             cond_labels=cond_labels, 
-            use_image_loss=True
+            use_image_loss=self.force_test_image_loss or self.use_image_loss, 
+            evaluation=True
         )
 
         return results
@@ -3897,7 +3977,7 @@ class DiffusionModel(ArgumentSaverModel):
         )
 
         # Clean-only epsilon targets and reconstruction must share a noiseless origin.
-        if min_timesteps == 0 and max_timesteps == 0 and self.use_image_loss \
+        if min_timesteps == 0 and max_timesteps == 0 and (self.use_image_loss or self._train_image_metrics) \
         and bool(self.noise_loss_coef > 0.) and not self.swap_noise_image and \
         not self.modify_first_t:
             raise ValueError(
@@ -5637,8 +5717,8 @@ class DiffusionModel(ArgumentSaverModel):
         [B,K]; each latent mean/log-variance pair contains matching real-floating
         [B,...] tensors, with the nonbatch shape determined by its reshaper. All enabled
         loss reductions cast to policy variable dtype. Teacher targets/masks can also
-        be role-ordered tuples. Role loss trackers may update through noise KD, but this
-        aggregator does not apply gradients or EMA updates.
+        be role-ordered tuples. The method updates the enabled teacher and reconstruction
+        trackers. Weighted FID and KID contribute to the total loss.
 
         Args:
             x0 (tf.Tensor): Clean images ``[B,H,W,C]``.
@@ -5675,7 +5755,7 @@ class DiffusionModel(ArgumentSaverModel):
                 in the teacher vocabulary.
                 Defaults to ``None``.
             evaluation (bool): Use the optional evaluation loss for noise, split-noise
-                and image metrics. Defaults to False; teacher losses are unchanged.
+                and image loss, and include the configured validation metrics. Defaults to False.
 
         Returns:
             tuple: Nine values: weighted total loss, raw noise loss, conditional noise
@@ -5749,6 +5829,27 @@ class DiffusionModel(ArgumentSaverModel):
             kl_loss * self.kl_loss_coef + 
             ctr_loss * self.ctr_loss_coef
         )
+        image_metric_names = self._test_image_metrics if evaluation else self._train_image_metrics
+        # Reuse the denoiser's reconstruction, including V1's selected diffusion rows.
+        if image_metric_names:
+            scores = self._image_evaluator.compute(
+                self.postprocess(x0), 
+                self.postprocess(x0_pred), 
+                classes, 
+                image_metric_names
+            )
+            for key, (score, count) in scores.items():
+                score = tf.cast(score, stable_dtype)
+                self._image_metric_trackers[key].update_state(
+                    tf.stop_gradient(score), 
+                    sample_weight=count
+                )
+                
+                # Only differentiable objectives with enabled coefficients influence the loss.
+                if key == "fid" and self.use_fid_loss:
+                    loss += self.fid_loss_coef * score
+                elif key == "kid" and self.use_kid_loss:  # Preserve the signed kernel estimate.
+                    loss += self.kid_loss_coef * score
 
         outputs = (
             loss, noise_loss, cond_noise_loss, 
@@ -6205,7 +6306,8 @@ class DiffusionModel(ArgumentSaverModel):
         use_image_loss: bool | None = None, 
         use_kl_loss: bool | None = None, 
         use_ctr_loss: bool | None = None, 
-        teacher_noise_mask: tf.Tensor | None = None
+        teacher_noise_mask: tf.Tensor | None = None, 
+        evaluation: bool = False
     ) -> dict[str, tf.Tensor]:
         """Update enabled diffusion metric trackers and return their results.
 
@@ -6270,6 +6372,7 @@ class DiffusionModel(ArgumentSaverModel):
                 used to compute noise_distil_loss; None includes every row.
                 Defaults to None; independent teacher targets can instead supply a role-ordered tuple of
                 bool/numeric [B] masks.
+            evaluation (bool): Include configured validation-only image metrics.
 
         Returns:
             dict[str, tf.Tensor]: Current running metric values keyed by tracker
@@ -6284,13 +6387,23 @@ class DiffusionModel(ArgumentSaverModel):
         use_image_loss = self.use_image_loss if use_image_loss is None else use_image_loss
         use_kl_loss = self.use_kl_loss if use_kl_loss is None else use_kl_loss
         use_ctr_loss = self.use_ctr_loss if use_ctr_loss is None else use_ctr_loss
-        use_total_loss = use_image_loss or use_kl_loss or use_ctr_loss or use_noise_distil_loss \
-                        if use_total_loss is None else use_total_loss
+        # An explicit total-loss switch takes precedence over the active component losses.
+        if use_total_loss is None:
+            use_total_loss = (use_image_loss or self.use_fid_loss or self.use_kid_loss or use_kl_loss or
+                              use_ctr_loss or use_noise_distil_loss or
+                              (evaluation and (self.force_test_fid or self.force_test_kid)))
 
         stable_dtype = tf.as_dtype(self.dtype_policy.variable_dtype)
         batch_weight = tf.cast(tf.shape(classes)[0], stable_dtype) \
                        if classes is not None else tf.cast(1., stable_dtype)
         results = {}
+        for key in self._test_image_metrics if evaluation else self._train_image_metrics:
+            tracker = self._image_metric_trackers[key]
+            results[tracker.name] = tf.where(
+                tracker.count > 0, 
+                tracker.result(), 
+                tf.cast(float("nan"), stable_dtype)
+            )
 
         # Update the total-loss tracker only when that loss was requested.
         if use_total_loss:
@@ -6932,9 +7045,15 @@ class DiffusionModel(ArgumentSaverModel):
 if __name__ == "__main__":
     network = DiffusionTransformer()
     model = DiffusionModel(network=network)
+    
     model.compile()
+    
     images = tf.zeros([1, network.image_size, network.image_size, network.channels])
     timesteps = tf.zeros([1], dtype=tf.int32)
     labels = tf.ones([1], dtype=tf.int32)
     outputs = model.call_network(images, timesteps, labels)
-    print(tf.nest.map_structure(lambda value: value.shape if tf.is_tensor(value) else value, outputs))
+    
+    print(tf.nest.map_structure(
+        lambda value: value.shape if tf.is_tensor(value) else value, 
+        outputs
+    ))

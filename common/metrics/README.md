@@ -164,14 +164,18 @@ when reproducible repeated runs are needed.
 
 ## Project model integration
 
-The diffusion wrappers implement custom training/evaluation steps. Passing these
-objects to `compile(metrics=...)` does not automatically generate replay samples
-or evaluate their distribution. Generate samples through the existing model API,
-extract features, then call the metrics explicitly as above. For custom steps,
-`update_state` and `result` operate on TensorFlow tensors. For multi-output
-classifier models, pass a small adapter selecting the intended score tensor to
-`ConditionalLabelConsistency.test_step`/`evaluate`, with appropriate preprocessing.
-The adapter must accept `training=False`.
+Diffusion wrapper constructor options enable FID and KID training objectives
+and validation measurements on one-step reconstructions. The wrapper can also
+score a classifier trained on synthetic images against clean real inputs.
+[Wrapper configuration and metric definitions](../../diffusion/models/wrapper/README.md#reconstruction-losses-and-evaluation-metrics).
+
+For reverse-diffusion replay, the continual learner scores generated candidates
+before selection. Its feature metrics compare populations from the old classes.
+For independent evaluations, generate samples, extract features and call the
+metrics explicitly as above. Each metric's `update_state` and `result` operate
+on TensorFlow tensors. For a multi-output classifier, pass an inference adapter
+that returns the class scores to `ConditionalLabelConsistency.test_step` or
+`evaluate`. The adapter must accept `training=False`.
 
 ## Focused checks
 

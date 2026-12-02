@@ -72,8 +72,8 @@ because dimensions, optimizer schedules, paths, progressive training, and
 continual settings are resolved consistently. Exact fields and edge cases are
 documented by each function and configuration dataclass.
 
-Generated replay can be evaluated explicitly with `common.metrics.FID`, `KID`,
-`GenerativePrecisionRecall`, `ConditionalLabelConsistency`, and `TSTR`. See
+The continual learner supports opt-in FID, KID, generative precision and recall,
+conditional label consistency, and train-on-synthetic/test-on-real (TSTR). See
 [generative replay metrics](metrics/README.md) for feature extraction, metric
 state, classifier evaluation, and integration with the custom diffusion steps.
 
@@ -602,24 +602,45 @@ Generation uses a seed per batch, so changing the batch size can change the samp
 `training.verbose` also controls replay-generation progress. Zero keeps it quiet;
 nonzero values show candidate generation or cache loading and elapsed time.
 Diffusion replay additionally shows batch counts and reverse-diffusion steps.
-After candidate generation or cache loading, verbose runs print three variation
-measurements for the complete candidate pool:
+After generating or loading a nonempty replay pool, the learner measures enabled
+metrics before candidate selection. Pass these options to `continually_learn(...)`
+or set them in the `continually_learn` configuration section. Explicitly enabled
+metrics also run in quiet mode.
 
-- `mean_image_std`: average standard deviation of pixel/channel values within
-  each image; this describes image contrast.
-- `mean_pixel_std`: standard deviation across images at each pixel/channel,
-  averaged across pixel/channel positions.
-- `within_class_pixel_std`: the same across-image calculation separately within
-  each generated class, then averaged equally over classes with at least two
-  candidates. It is unavailable if no class has two candidates.
+| Hyperparameter | Default | Measurement |
+|---|---|---|
+| `replay_mean_image_std` | `None` | Average within-image contrast. By default, ordinary verbose runs and semantic runs with `mechanistic_metrics=True` report it. |
+| `replay_mean_pixel_std` | `False` | Average pixelwise standard deviation across the full candidate pool. |
+| `replay_within_class_pixel_std` | `False` | Pixelwise standard deviation within each conditioning class, averaged equally over classes with at least two images. |
+| `replay_fid`, `replay_kid` | Both `False` | Fréchet distance and unbiased cubic-kernel MMD between held-out real and generated features. |
+| `replay_precision`, `replay_recall` | Both `False` | Coverage of generated features by the real feature manifold, and coverage of real features by the generated manifold. Each direction runs independently. |
+| `replay_conditional_label_consistency` | `False` | Agreement of a supplied independent classifier with the requested original dataset class. |
+| `replay_tstr` | `False` | Real old-class accuracy of a fresh classifier trained only on generated images and their requested labels. |
 
-Diffusion samples are converted from raw pixels to `[0,1]` with the wrapper's
-public `preprocess(samples, "min-max")`; VAE values use their native units.
-The calculations cover the
-full candidate pool rather than averaging batch statistics, and appear in
-`task_resource_metrics` under `replay.variation`. These are variation checks:
-random noise can also score highly, so they do not establish image quality or
-replay usefulness.
+The three pixel statistics use the full candidate pool in chunks. Diffusion
+statistics are in normalized pixel units and VAE statistics use loader units.
+The six opt-in feature and classifier scores share a random sample without
+replacement of up to `replay_metric_max_samples` rows per population (512 by
+default). Their real reference contains only previously learned classes. The
+development phase uses validation images. Other phases use test images.
+Conditional label consistency requires only generated images. Insufficient
+samples produce an unavailable score. TSTR requires two old classes.
+
+Feature metrics share one fixed pooled ImageNet InceptionV3 extractor, loaded
+on first use. Keras may download its weights if absent. For a domain-specific
+feature distance, set `replay_metric_feature_extractor_path` to a saved Keras
+model that accepts loader-space images and returns a feature matrix.
+Conditional label consistency requires `replay_metric_classifier_path` pointing
+to a saved independent Keras classifier. It must accept loader-space inputs and
+return scores indexed by original dataset class ID. TSTR fits a fresh MLP for
+`replay_metric_tstr_epochs` epochs (10 by default).
+
+Use `return_details=True` to read `result["task_replay_metrics"]`, one dictionary
+per task. A task without measured generated replay has an empty dictionary.
+`reporting.save_csv: true` writes `replay_metrics.csv` in the run's results
+directory. A direct call can set `replay_metrics_csv_path="results/replay.csv"` to
+choose its destination. The same setting overrides the configured destination.
+The CSV uses zero-based task indices and leaves unavailable measurements blank.
 
 Generated-image previews are enabled by default and display one randomly
 selected image for each class represented in the generated replay pool. Set

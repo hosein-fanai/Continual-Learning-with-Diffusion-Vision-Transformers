@@ -29,9 +29,11 @@ from common.continual_reporting import (
     continual_metrics, 
     observed_max, 
     observed_mean, 
+    replay_metric_history, 
     task_accuracy_summaries, 
     write_continual_csv_artifacts, 
-    write_continual_tensorboard_summaries
+    write_continual_tensorboard_summaries, 
+    write_replay_metrics_csv
 )
 
 
@@ -271,6 +273,75 @@ class ContinualReportingTests(unittest.TestCase):
                             ("schedule", "task_count")
                         }
                     )
+
+    def test_configured_learner_returns_and_saves_enabled_replay_metrics(self) -> None:
+        """Exercise the public configuration path and both CSV tables with two real task fits."""
+
+        from common.learner import continually_learn
+        from common.tests.test_config_experiments_continual import _pixels, _tiny_config
+
+
+        self.addCleanup(tf.keras.backend.clear_session)
+        with tempfile.TemporaryDirectory() as output:
+            config = _tiny_config("continual_vae_dnn", Path(output))
+            root = Path(config.training.results_path)
+            config.reporting.save_csv = True
+            config.continually_learn.return_details = True
+            config.continually_learn.replay_mean_pixel_std = True
+            config.continually_learn.replay_mean_image_std = False
+            config.continually_learn.replay_within_class_pixel_std = False
+            with patch("tensorflow.keras.datasets.cifar10.load_data", side_effect=_pixels), \
+            patch("common.learner.GeneratedReplayEvaluator") as optional_evaluator:
+                details = continually_learn(config)
+            optional_evaluator.assert_not_called()
+            history = details["task_replay_metrics"]
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0], {})
+            self.assertTrue(np.isfinite(history[1]["mean_pixel_std"]))
+            directory = Path(config.training.results_path)
+            self.assertEqual(directory.parent, root)
+            replay_path = directory / "replay_metrics.csv"
+            self.assertEqual(Path(details["replay_metrics_csv_path"]), replay_path)
+            self.assertEqual(list(root.rglob("replay_metrics.csv")), [replay_path])
+            rows = _read_rows(replay_path)
+            self.assertEqual([row["task_index"] for row in rows], ["0", "1"])
+            self.assertEqual(rows[0]["mean_pixel_std"], "")
+            self.assertEqual(float(rows[1]["mean_pixel_std"]), history[1]["mean_pixel_std"])
+            for name in ("mean_image_std", "within_class_pixel_std", "fid", "tstr"):
+                self.assertNotIn(name, rows[1])
+                self.assertNotIn(name, history[1])
+            self.assertTrue(any(row["metric"] == "replay/metrics/mean_pixel_std" and row["task_index"] == "1"
+                                for row in _read_rows(directory / "task_metrics.csv")))
+
+    def test_replay_history_and_csv_preserve_measurements_across_task_boundaries(self) -> None:
+        """Recover old variation data, retain missing values and honor the explicit destination."""
+
+        resources = [
+            {"replay": {}}, 
+            {"replay": {"variation": {"mean_pixel_std": 0.125}}}, 
+            {"replay": {"metrics": {"fid": None, "reference_classes": [3, 5]}}}, 
+            {"replay": {"metrics": {}, "variation": {"mean_pixel_std": 0.25}}}
+        ]
+        history = replay_metric_history(resources)
+        self.assertEqual(history, [{}, {"mean_pixel_std": 0.125}, {"fid": None, "reference_classes": [3, 5]}, {}])
+        with tempfile.TemporaryDirectory() as output:
+            root = Path(output)
+            details = {"task_replay_metrics": history}
+            paths = write_continual_csv_artifacts(details, root)
+            rows = _read_rows(paths["replay_metrics"])
+            self.assertEqual([row["task_index"] for row in rows], ["0", "1", "2", "3"])
+            self.assertEqual(rows[1]["mean_pixel_std"], "0.125")
+            self.assertEqual(rows[2]["fid"], "")
+            self.assertEqual(rows[2]["reference_classes"], "[3,5]")
+            self.assertEqual(rows[3]["mean_pixel_std"], "")
+            self.assertNotIn("kid", rows[0])
+
+            explicit = write_replay_metrics_csv(history, root / "custom" / "scores.csv")
+            details["replay_metrics_csv_path"] = str(explicit)
+            other_paths = write_continual_csv_artifacts(details, root / "other_results")
+            self.assertEqual(other_paths["replay_metrics"], explicit)
+            self.assertEqual(_read_rows(explicit), rows)
+            self.assertFalse((root / "other_results" / "replay_metrics.csv").exists())
 
     def test_task_diagnostics_flatten_into_task_metrics_csv(
         self: "ContinualReportingTests"

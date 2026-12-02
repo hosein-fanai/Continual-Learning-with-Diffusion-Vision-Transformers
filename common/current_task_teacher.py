@@ -193,8 +193,16 @@ def make_current_task_teacher(
         noise_loss_coef=(float(student.noise_loss_coef) or 1.) if noise_active else 0., 
         noise_distil_loss_coef=0., 
         image_loss_coef=0., 
+        fid_loss_coef=0., 
+        kid_loss_coef=0., 
         kl_loss_coef=0., 
         ctr_loss_coef=0., 
+        force_test_fid=False, 
+        force_test_kid=False, 
+        use_test_precision=False, 
+        use_test_recall=False, 
+        use_test_conditional_label_consistency=False, 
+        use_test_tstr=False, 
         seed=seed, 
         dtype=student.dtype_policy
     )

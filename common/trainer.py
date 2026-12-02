@@ -1437,6 +1437,10 @@ def train_model(
             model["classifier"].save(template_path)
 
         continual_kwargs = deepcopy(continual_kwargs)
+        save_replay_csv = config.reporting.save_csv if config is not None else kwargs.get("save_csv", False)
+        # An explicit replay destination takes precedence over the shared run directory.
+        if save_replay_csv and continual_kwargs.get("replay_metrics_csv_path") is None:
+            continual_kwargs["replay_metrics_csv_path"] = os.path.join(image_callback.results_path, "replay_metrics.csv")
         # The worker owns this live observer separately from the serializable training configuration.
         if on_task_accuracy is not None:
             continual_kwargs["on_task_accuracy"] = on_task_accuracy

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -10,6 +12,8 @@ import tensorflow as tf
 
 from common.learner import _run_continual_tasks
 from common.recovery import _recovery_descriptor, compile_recovery_descriptor, fingerprint_state
+from common.tests import test_continual_integration
+from diffusion import DiffusionModel
 
 
 def _scaled_loss(scale: float) -> object:
@@ -40,6 +44,49 @@ def _scaled_loss(scale: float) -> object:
 
 class ContinualBudgetTests(unittest.TestCase):
     """Reject altered or empty budgets before runtime, data, or model mutation."""
+
+    def test_default_diffusion_metrics_preserve_existing_recovery_identity(self) -> None:
+        """A default wrapper fingerprints like one saved before reconstruction metrics were added."""
+
+        model = test_continual_integration.ContinualIntegrationTests._generator()
+        self.addCleanup(tf.keras.backend.clear_session)
+        config = model.get_config()
+        added = {
+            "fid_loss_coef", "kid_loss_coef", "force_test_image_loss", "force_test_fid", "force_test_kid", 
+            "use_test_precision", "use_test_recall", "use_test_conditional_label_consistency", "use_test_tstr", 
+            "image_metric_feature_extractor_path", "image_metric_classifier_path", "tstr_classifier_path"
+        }
+        self.assertTrue(added <= config.keys())
+        actual = _recovery_descriptor(model)
+        legacy = {key: value for key, value in config.items() if key not in added}
+        with patch.object(model, "get_config", return_value=legacy):
+            self.assertEqual(_recovery_descriptor(model), actual)
+        no_image_validation = {**config, "force_test_image_loss": False}
+        with patch.object(model, "get_config", return_value=no_image_validation):
+            self.assertNotEqual(_recovery_descriptor(model), actual)
+
+    def test_recovery_authenticates_the_loaded_feature_model(self) -> None:
+        """Replacing a feature model at the same path changes only subsequently loaded evaluators."""
+
+        model = test_continual_integration.ContinualIntegrationTests._generator()
+        self.addCleanup(tf.keras.backend.clear_session)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "features.keras"
+            feature_model = tf.keras.Sequential([
+                tf.keras.Input(shape=(2, 2, 1)), tf.keras.layers.Flatten(), 
+                tf.keras.layers.Dense(1, use_bias=False, kernel_initializer="ones")
+            ])
+            feature_model.save(path)
+            settings = {**model.get_config(), "force_test_fid": True, "image_metric_feature_extractor_path": str(path)}
+            first = DiffusionModel.from_config(settings)
+            original = _recovery_descriptor(first)["config"]["image_metric_feature_extractor_path"]
+            feature_model.layers[-1].set_weights([np.zeros((4, 1), dtype="float32")])
+            feature_model.save(path)
+            second = DiffusionModel.from_config(settings)
+            changed = _recovery_descriptor(second)["config"]["image_metric_feature_extractor_path"]
+            self.assertEqual(original, _recovery_descriptor(first)["config"]["image_metric_feature_extractor_path"])
+            self.assertEqual(original["topology"], changed["topology"])
+            self.assertNotEqual(original["weights"], changed["weights"])
 
     def test_invalid_budgets_fail_before_runtime(self) -> None:
         """Reject zeros, negative counts, fractions, strings and booleans.

@@ -561,6 +561,39 @@ def _model_weight_descriptor(model: object) -> list[dict[str, object]] | None:
     ]
 
 
+def _image_metric_recovery_config(model: object, config: dict[str, object]) -> dict[str, object]:
+    """Keep legacy diffusion fingerprints and bind active evaluators to their live frozen weights."""
+
+    # Other model families may expose arbitrary constructor keys of their own.
+    if "fid_loss_coef" not in config or not isinstance(model, tf.keras.Model):
+        return config
+    from diffusion.models.wrapper.diffusion_model import DiffusionModel
+
+
+    # Diffusion classifiers inherit the same reconstruction controls.
+    if not isinstance(model, DiffusionModel):
+        return config
+    config = dict(config)
+    for key, default in (
+        ("fid_loss_coef", 0.), ("kid_loss_coef", 0.), ("force_test_image_loss", True), ("force_test_fid", False), 
+        ("force_test_kid", False), ("use_test_precision", False), ("use_test_recall", False), 
+        ("use_test_conditional_label_consistency", False), ("use_test_tstr", False)
+    ):
+        # A legacy wrapper always reported validation image loss. Its other new metrics were absent.
+        if config.get(key) == default:
+            del config[key]
+    evaluator = model._image_evaluator
+    for key, role in (("image_metric_feature_extractor_path", "extractor"), 
+                      ("image_metric_classifier_path", "classifier"), ("tstr_classifier_path", "tstr_classifier")):
+        config.pop(key, None)
+        network = getattr(evaluator, role, None)
+        # Only an active inference model can affect the measurements or objective.
+        if network is not None:
+            topology = "imagenet_inception_v3_pool_avg" if role == "extractor" and evaluator.use_inception else _recovery_descriptor(network)
+            config[key] = {"topology": fingerprint_state(topology), "weights": fingerprint_state(_model_weight_descriptor(network))}
+    return config
+
+
 def _recovery_descriptor(
     value: object, 
     active_ids: set[int] | None = None, 
@@ -570,6 +603,8 @@ def _recovery_descriptor(
 
     Primitive values retain their meaning; arrays are content-hashed, containers are
     traversed recursively, and Keras objects use their constructor configuration.
+    Diffusion wrappers identify active auxiliary evaluators by topology and frozen
+    weights, so moving a saved model preserves its identity.
     Sets and non-string-key mappings are ordered by stable fingerprints. Active
     reference cycles are marked rather than traversed repeatedly. Unknown objects
     contribute a qualified type name, not full state or process-local identity.
@@ -690,6 +725,9 @@ def _recovery_descriptor(
                 raise ValueError(
                     f"Cannot fingerprint {_qualified_name(value)} config."
                 ) from error
+            # Reconstruction evaluator identities belong to recovery, independently of constructor serialization.
+            if isinstance(config, dict):
+                config = _image_metric_recovery_config(value, config)
             return {
                 "type": _qualified_name(value), 
                 "config": _recovery_descriptor(
@@ -1099,7 +1137,8 @@ def _model_topology_descriptor(model: object) -> dict[str, object] | None:
     """Describe a model's constructor configuration and initialized variable topology.
 
     The result records shapes, dtypes, and trainability without reading mutable
-    weight values. It does not build missing layers or change the supplied model.
+    student weight values. Active frozen diffusion evaluators also contribute their
+    content fingerprints. It does not build missing layers or change the supplied model.
 
     Args:
         model (object): Keras-like object with optional ``weights``, or None.

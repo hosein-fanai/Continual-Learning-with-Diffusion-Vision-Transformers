@@ -15,6 +15,17 @@ from common.keras_registry import register_canonical_keras_serializable
 from common.metrics._features import FeatureBuffer, positive_count
 
 
+def squared_feature_distances(left: tf.Tensor, right: tf.Tensor) -> tf.Tensor:
+    """Compute nonnegative Euclidean squared distances using a rectangular Gram matrix."""
+
+    distances = (
+        tf.reduce_sum(tf.square(left), axis=1)[:, None]
+        + tf.reduce_sum(tf.square(right), axis=1)[None, :]
+        - 2. * tf.matmul(left, right, transpose_b=True)
+    )
+    return tf.maximum(distances, 0.)
+
+
 @register_canonical_keras_serializable()
 class GenerativePrecisionRecall(FeatureBuffer):
     """Measure fidelity and coverage separately in a fixed feature space.
@@ -161,12 +172,7 @@ class GenerativePrecisionRecall(FeatureBuffer):
             floating dtype; clipping only corrects negative distance values.
         """
 
-        distances = (
-            tf.reduce_sum(tf.square(left), axis=1)[:, None]
-            + tf.reduce_sum(tf.square(right), axis=1)[None, :]
-            - 2. * tf.matmul(left, right, transpose_b=True)
-        )
-        return tf.maximum(distances, 0.)
+        return squared_feature_distances(left, right)
 
     def _radii(self, features: tf.Tensor) -> tf.Tensor:
         """Find the squared kth-other-neighbour radius for each population row.
@@ -304,6 +310,25 @@ class GenerativePrecisionRecall(FeatureBuffer):
         )
         return count / tf.cast(size, self.dtype)
 
+    def result_for(self, component: str) -> tf.Tensor:
+        """Compute one direction, requiring k+1 centers and at least one query."""
+
+        real, generated = self.populations(1)
+        # Precision measures generated queries inside real feature balls.
+        if component == "precision":
+            centers, queries = real, generated
+        # Recall measures real queries inside generated feature balls.
+        elif component == "recall":
+            centers, queries = generated, real
+        # Direction must be one of the two published components.
+        else:
+            raise ValueError("component must be 'precision' or 'recall'.")
+        tf.debugging.assert_greater(
+            tf.shape(centers)[0], self.num_neighbors, 
+            message=f"{component} needs more centers than num_neighbors."
+        )
+        return self._membership(queries, centers, self._radii(centers))
+
     def result(self) -> dict[str, tf.Tensor]:
         """Compute precision and recall over the complete stored populations.
 
@@ -329,12 +354,9 @@ class GenerativePrecisionRecall(FeatureBuffer):
             a single device because feature buffers are not replica-merged.
         """
 
-        real, generated = self.populations(self.num_neighbors + 1)
-        real_radii = self._radii(real)
-        generated_radii = self._radii(generated)
         return {
-            "precision": self._membership(generated, real, real_radii), 
-            "recall": self._membership(real, generated, generated_radii)
+            "precision": self.result_for("precision"), 
+            "recall": self.result_for("recall")
         }
 
     def get_config(self) -> dict[str, Any]:

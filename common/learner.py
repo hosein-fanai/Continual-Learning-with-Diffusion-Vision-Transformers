@@ -73,10 +73,13 @@ from common.continual_reporting import (
     check_task_average_accuracy, 
     continual_metrics as _continual_metrics, 
     observed_mean as _observed_mean, 
-    task_accuracy_summaries as _task_accuracy_summaries
+    replay_metric_history, 
+    task_accuracy_summaries as _task_accuracy_summaries, 
+    write_replay_metrics_csv
 )
 from common.runtime import configure_runtime, derive_seed
 from common.replay_diagnostics import generated_sample_variation
+from common.replay_evaluation import FEATURE_METRICS, GeneratedReplayEvaluator
 from common.replay_preview import show_generated_replay
 from common.recovery import (
     save_task_progress, 
@@ -1157,8 +1160,8 @@ def _sample_diffusion_replay(
         # Report each bounded generation batch only when progress output is enabled.
         if verbose:
             print(
-                f"Replay generation batch {chunk_index + 1}/{len(batch_starts)} "
-                f"({len(chunk_labels)} samples)", 
+                f"  Replay generation batch {chunk_index + 1}/{len(batch_starts)}"
+                f"  |  examples {start + 1:,} to {start + len(chunk_labels):,} of {len(labels):,}", 
                 flush=True
             )
         chunks.append(generative_model.sample(
@@ -1459,6 +1462,20 @@ def _run_continual_tasks(
     semantic_tensorboard_path: str | None = None, 
     on_task_accuracy: Callable[[int, float], None] | None = None, 
     joint_prefix: Mapping[str, object] | None = None, 
+    replay_mean_image_std: bool | None = None, 
+    replay_mean_pixel_std: bool = False, 
+    replay_within_class_pixel_std: bool = False, 
+    replay_fid: bool = False, 
+    replay_kid: bool = False, 
+    replay_precision: bool = False, 
+    replay_recall: bool = False, 
+    replay_conditional_label_consistency: bool = False, 
+    replay_tstr: bool = False, 
+    replay_metric_feature_extractor_path: str | None = None, 
+    replay_metric_classifier_path: str | None = None, 
+    replay_metric_max_samples: int = 512, 
+    replay_metric_tstr_epochs: int = 10, 
+    replay_metrics_csv_path: str | None = None, 
     verbose: bool | int = True, 
     seed: int | None = None
 ) -> list[float] | dict[str, object]:
@@ -1594,6 +1611,32 @@ def _run_continual_tasks(
         replay_cache_mode (str): off generates without caching; read requires a matching
             archive; write stores a pool; read_write reuses a matching pool or generates
             one. Defaults to ``'off'``.
+        replay_mean_image_std (bool | None): Mean contrast within each generated image.
+            None preserves legacy verbose/semantic diagnostics. Explicit booleans apply even in quiet runs.
+        replay_mean_pixel_std (bool): Mean coordinate-wise deviation across generated images. Defaults to ``False``.
+        replay_within_class_pixel_std (bool): Mean coordinate-wise deviation within conditioning classes. Defaults to ``False``.
+        replay_fid (bool): Fréchet distance between real and generated features.
+            Defaults to ``False``.
+        replay_kid (bool): Unbiased cubic-kernel MMD between real and generated features.
+            Defaults to ``False``.
+        replay_precision (bool): Fraction of generated features covered by the real feature manifold.
+            Defaults to ``False``.
+        replay_recall (bool): Fraction of real features covered by the generated feature manifold.
+            Defaults to ``False``.
+        replay_conditional_label_consistency (bool): Agreement with requested labels using an independent saved classifier.
+            Defaults to ``False``.
+        replay_tstr (bool): Accuracy on held-out real data of a fresh classifier trained on generated candidates.
+            Defaults to ``False``.
+        replay_metric_feature_extractor_path (str | None): Optional saved Keras feature model on loader values. None selects ImageNet InceptionV3.
+            Defaults to ``None``.
+        replay_metric_classifier_path (str | None): Saved independent Keras classifier on loader values with original dataset-ID columns.
+            Defaults to ``None``.
+        replay_metric_max_samples (int): Maximum rows per population for the optional common.metrics evaluations.
+            Defaults to ``512``.
+        replay_metric_tstr_epochs (int): Synthetic-only epochs for each fresh TSTR classifier.
+            Defaults to ``10``.
+        replay_metrics_csv_path (str | None): Optional CSV destination for generated replay metrics. Overrides the default reporting.save_csv destination.
+            Defaults to ``None``.
         mechanistic_metrics (bool): Whether to compute bounded replay-quality, old-class
             probability drift, and held-out calibration diagnostics. Defaults to ``False``.
         mechanistic_max_samples (int): Maximum retained/probe rows for optional diagnostics
@@ -1760,9 +1803,9 @@ def _run_continual_tasks(
             each task-end cutoff check. An observer with a checkpoint method can
             also receive single-pass joint and semantic validation measurements.
         joint_prefix: An authenticated two-task campaign request to capture or load task one's ordinary V1 fit.
-        verbose (bool | int): Training/reporting verbosity, replay-generation progress,
-            generated-sample variation metrics, and whether task summaries and history
-            plots are displayed.
+        verbose (bool | int): Show training and replay progress, enabled metric values,
+            task summaries and history plots. In ordinary runs it also supplies the
+            default for replay_mean_image_std.
             Defaults to ``True``.
         seed (int | None): Master seed for task, data, replay, callback, model, and ensemble
             streams; None leaves stochastic initialization uncontrolled by a master seed.
@@ -2058,6 +2101,18 @@ def _run_continual_tasks(
         if semantic_tensorboard_path is not None:
             semantic_trainer.trainer.tensorboard_path = Path(semantic_tensorboard_path)
     hybrid_v2 = semantic_trainer is not None and semantic_trainer.options.method == "hybrid_v2"
+    legacy_variation = bool(verbose) if semantic_trainer is None else mechanistic_metrics
+    variation_flags = {
+        "mean_image_std": legacy_variation if replay_mean_image_std is None else replay_mean_image_std, 
+        "mean_pixel_std": replay_mean_pixel_std, 
+        "within_class_pixel_std": replay_within_class_pixel_std
+    }
+    evaluation_names = [name for name, enabled in {
+        "fid": replay_fid, "kid": replay_kid, "precision": replay_precision, "recall": replay_recall, 
+        "conditional_label_consistency": replay_conditional_label_consistency, "tstr": replay_tstr
+    }.items() if enabled]
+    feature_metrics_requested = bool(FEATURE_METRICS.intersection(evaluation_names))
+    measure_candidates = bool(evaluation_names) or any(variation_flags.values())
     # A saved ordinary backbone includes its original warmup. A new V2 capture cannot
     # substitute that warmup for the first-task joint fit or omit a trained VI projector.
     if hybrid_v2 and joint_prefix is not None and (semantic_trainer.options.pretrain_vi_weight
@@ -2164,9 +2219,10 @@ def _run_continual_tasks(
         # Identify the ordinary fit before its native Keras progress bar starts.
         if semantic_trainer is not None and verbose:
             phase = {
-                "fit": "joint training", "fit_joint": "joint training", "fit_generator": "generator", "fit_discriminator": "classifier", 
-                "fit_teacher": f"{phase_fit_kwargs.get('teacher_name', 'previous')} teacher"
-            }.get(fit_method, fit_method)
+                "fit": "joint training", "fit_joint": "joint training", 
+                "fit_generator": "generator training", "fit_discriminator": "classifier training", 
+                "fit_teacher": f"{phase_fit_kwargs.get('teacher_name', 'previous')} teacher training"
+            }.get(fit_method, fit_method.replace("_", " "))
             # A positive VI weight adds the semantic objective to the same student minibatch.
             if hybrid_v2 and fit_method in ("fit", "fit_joint") and semantic_trainer.options.pretrain_vi_weight:
                 phase = "joint training with TMCL view invariance"
@@ -3225,6 +3281,18 @@ def _run_continual_tasks(
         dataset_seed=dataset_seed, verbose=verbose if semantic_trainer is not None else False
     )
 
+    replay_evaluator = None
+    # Validate selected evaluator settings before training. Its networks load on first use.
+    if evaluation_names and use_generative_replay and not use_buffer and generative_model is not None and task_limit > 1:
+        # A vector loader needs an explicitly compatible representation.
+        if feature_metrics_requested and return_features and replay_metric_feature_extractor_path is None:
+            raise ValueError("Feature-vector replay requires replay_metric_feature_extractor_path for feature metrics.")
+        replay_evaluator = GeneratedReplayEvaluator(
+            evaluation_names, feature_extractor_path=replay_metric_feature_extractor_path, 
+            classifier_path=replay_metric_classifier_path, max_samples=replay_metric_max_samples, 
+            tstr_epochs=replay_metric_tstr_epochs
+        )
+
     matched_current_counts = None
     # Validate every planned current pool before training or checkpoint publication.
     if replay_budget_mode == "match_current":
@@ -3425,6 +3493,22 @@ def _run_continual_tasks(
         run_descriptor["replay"]["generation_batch_size"] = generation_batch_size
 
     # Extra runtime identities enter only new-mode fingerprints, preserving legacy runs.
+    if evaluation_names or replay_mean_image_std is not None or replay_mean_pixel_std or replay_within_class_pixel_std:
+        metric_descriptor = {"variation": variation_flags, "metrics": evaluation_names}
+        # Record only settings that influence the requested measurements.
+        if evaluation_names:
+            metric_descriptor["max_samples"] = replay_metric_max_samples
+        # A custom feature model's contents determine the comparison space.
+        if feature_metrics_requested:
+            metric_descriptor["extractor"] = _artifact_recovery_descriptor(replay_metric_feature_extractor_path)
+        # Classifier weights are part of conditional-label agreement's identity.
+        if replay_conditional_label_consistency:
+            metric_descriptor["classifier"] = _artifact_recovery_descriptor(replay_metric_classifier_path)
+        # TSTR refits its probe for each measured pool.
+        if replay_tstr:
+            metric_descriptor["tstr_epochs"] = replay_metric_tstr_epochs
+        run_descriptor["replay"]["candidate_metrics"] = metric_descriptor
+    # A separate dataset seed changes the real examples in the experiment.
     if dataset_seed is not None:
         run_descriptor["data"]["dataset_seed"] = dataset_seed
     # Task-local optimizer resets are opt-in; legacy recovery fingerprints stay unchanged.
@@ -3727,7 +3811,7 @@ def _run_continual_tasks(
             semantic_trainer.finish_restore(saved["semantic_consolidation_state"])
             # Report a restored boundary after its model and semantic state are ready.
             if verbose:
-                print(f"Restored semantic consolidation through task {start_task_index} from {resume_from}", flush=True)
+                print(f"Restored semantic consolidation through task {start_task_index}\n  Checkpoint  {resume_from}", flush=True)
         # Recreate model-owned Python state before reinstating the saved random streams.
         if model_task_hooks:
             model_task_hooks[2](saved["model_task_state"], completed_tasks=start_task_index)
@@ -3741,6 +3825,9 @@ def _run_continual_tasks(
         for name, values in task_state.items():
             values.extend(saved.get(name, []))
 
+        # Older checkpoints can predate the per-task resource ledger.
+        if "task_resource_metrics" not in saved:
+            task_resource_metrics.extend({} for _ in range(start_task_index))
         previous_replay_samples = saved.get("previous_replay_samples")
         previous_replay_labels = saved.get("previous_replay_labels")
         checkpoint_paths.append(str(recovered.task_dir))
@@ -3821,7 +3908,7 @@ def _run_continual_tasks(
         _validate_recovery_identity()
         fit_student_this_task = not hybrid_v2 or task_index == 0
         # Later v2 tasks consume ordinary replay only for labelled consolidation or requested diagnostics.
-        use_replay_pool = (fit_student_this_task or mechanistic_metrics or
+        use_replay_pool = (fit_student_this_task or mechanistic_metrics or measure_candidates or
                            (semantic_trainer.trainer.settings.consolidation_epochs > 0 and
                             semantic_trainer.trainer.settings.consolidation_joint_loss_weight > 0))
         # Optional fit checkpoints use the same task serializer and leave ordinary fits unchanged.
@@ -4035,10 +4122,9 @@ def _run_continual_tasks(
                 for label in group
             ]
             print(
-                75*'-', 
-                f"\nStarting new task: {task_index + 1}/{len(original_task_groups)}, "
-                f"Task's class size: {len(original_task_groups[task_index])}, "
-                f"Introduced classes so far: {introduced_classes}", 
+                f"\nTask {task_index + 1}/{len(original_task_groups)}\n"
+                f"  New classes    {len(new_classes):>3}   {original_task_groups[task_index]}\n"
+                f"  Classes so far {seen_class_num:>3}   {introduced_classes}", 
                 flush=True
             )
 
@@ -4343,7 +4429,7 @@ def _run_continual_tasks(
             if read_cached_pool:
                 # An empty pool needs no cache-loading progress message.
                 if verbose and candidate_count:
-                    print(f"Loading {candidate_count} replay candidates from cache...", flush=True)
+                    print(f"Loading {candidate_count:,} replay candidates from cache", flush=True)
                 # The read branch ignores candidate x bytes; only exact count,
                 # stream seed, class set, and archive checksums authenticate it.
                 x_buffer, y_buffer, cache_path = _cached_replay_candidates(
@@ -4360,7 +4446,7 @@ def _run_continual_tasks(
             else:
                 # An empty pool needs no generation progress message.
                 if verbose and candidate_count:
-                    print(f"Generating {candidate_count} replay candidates...", flush=True)
+                    print(f"Generating {candidate_count:,} replay candidates from earlier tasks", flush=True)
                 # VAE generation exposes a per-class API; reduce only the
                 # opt-in non-divisible fixed-total case to an exact pool.
                 # Preserve a correctly shaped pool for an explicit zero budget.
@@ -4424,40 +4510,64 @@ def _run_continual_tasks(
             # Report the realized candidate count and sampling time when requested.
             if verbose and candidate_count:
                 print(
-                    f"Replay candidates ready: {len(x_buffer)} samples "
-                    f"in {task_resource['seconds']['generator_sampling']:.1f}s", 
+                    f"Replay pool ready  |  {len(x_buffer):,} candidates  |  "
+                    f"{task_resource['seconds']['generator_sampling']:.1f} s elapsed", 
                     flush=True
                 )
             task_resource["replay"]["cache_path"] = cache_path
             candidate_ids = _label_ids(y_buffer)
 
-            # Hybrid progress alone should not run a separate pass over generated images.
-            measure_variation = mechanistic_metrics if semantic_trainer is not None else verbose
-            # Merge variation statistics only when a requested nonempty cohort exists.
-            if measure_variation and len(x_buffer):
+            # Evaluate the candidate pool before selection, including candidates read from cache.
+            if len(x_buffer) and measure_candidates:
                 diagnostics_started = time.perf_counter()
-                variation = generated_sample_variation(
-                    generative_model.preprocess(x_buffer, "min-max")
-                    if isinstance(generative_model, DiffusionModel) else x_buffer, 
-                    candidate_ids, batch_size=batch_size, value_range=1.
-                )
-                variation["units"] = (
-                    "normalized pixel [0, 1]" if isinstance(generative_model, DiffusionModel)
-                    else "loader values"
-                )
-                task_resource["replay"]["variation"] = variation
-                within_class = variation["within_class_pixel_std"]
-                within_text = "unavailable (need >=2 samples per class)" if within_class is None \
-                    else f"{within_class:.6f}"
-                # Quiet runs can still request and retain the replay diagnostics.
-                if verbose:
-                    print(
-                        f"Generated replay variation ({variation['units']}): "
-                        f"mean_image_std={variation['mean_image_std']:.6f}, "
-                        f"mean_pixel_std={variation['mean_pixel_std']:.6f}, "
-                        f"within_class_pixel_std={within_text}", 
-                        flush=True
+                metrics = {"sample_count": len(candidate_ids)}
+                # The legacy variation statistics use the full generated pool.
+                if any(variation_flags.values()):
+                    variation = generated_sample_variation(
+                        x_buffer, candidate_ids, batch_size=batch_size, 
+                        value_range=255. if isinstance(generative_model, DiffusionModel) else 1., **variation_flags
                     )
+                    variation["units"] = "normalized pixel [0, 1]" if isinstance(generative_model, DiffusionModel) else "loader values"
+                    task_resource["replay"]["variation"] = variation
+                    metrics.update(variation)
+                # Feature distances and classifier probes share a bounded evaluation cohort.
+                if replay_evaluator is not None:
+                    original_ids = np.asarray(class_order)
+                    reference_x, reference_y = None, None
+                    metrics["evaluated_candidate_count"] = min(replay_metric_max_samples, len(candidate_ids))
+                    # Conditional-label consistency only needs the generated images.
+                    if feature_metrics_requested or replay_tstr:
+                        reference_split = "validation" if experiment_phase == "development" else "test"
+                        split_x, split_y = (all_x_val, all_y_val) if reference_split == "validation" else (all_x_test, all_y_test)
+                        reference_x, reference_y = _select_classes(split_x, split_y, old_classes)
+                        reference_y = original_ids[_label_ids(reference_y)]
+                        metrics["reference_split"] = reference_split
+                        metrics["evaluated_real_count"] = min(replay_metric_max_samples, len(reference_y))
+                    metrics.update(replay_evaluator.evaluate(
+                        x_buffer, original_ids[candidate_ids], reference_x, reference_y, old_original_classes, 
+                        preprocess_mode=load_dataset_fn_kwargs["preprocess"], batch_size=batch_size, 
+                        seed=derive_seed(task_seed, "generated_replay_metrics")
+                    ))
+                    del reference_x, reference_y
+                task_resource["replay"]["metrics"] = metrics
+                # Show enabled scores one per line with their units and reference population.
+                if verbose:
+                    lines = [f"Generated replay metrics | Task {task_index + 1} | {len(candidate_ids):,} candidates"]
+                    # Report sample counts separately so the metric values remain easy to scan.
+                    if "reference_split" in metrics:
+                        lines.append(f"  Reference: {metrics['evaluated_real_count']:,} real {metrics['reference_split']} examples")
+                    for names, context in (
+                        ([name for name, enabled in variation_flags.items() if enabled], metrics.get("units")), 
+                        (evaluation_names, f"{metrics.get('evaluated_candidate_count', 0):,} evaluated candidates")
+                    ):
+                        # Omit empty metric groups, even if a different group ran.
+                        if names:
+                            lines.append(f"  {context}")
+                            for name in names:
+                                value = metrics[name]
+                                formatted = "unavailable" if value is None else f"{value:.6f}"
+                                lines.append(f"    {name:<28} {formatted}")
+                    print("\n".join(lines), flush=True)
                 task_resource["seconds"]["replay_diagnostics"] = float(
                     time.perf_counter() - diagnostics_started
                 )
@@ -4948,9 +5058,10 @@ def _run_continual_tasks(
                 # The restarted counter must also be the reference for resource accounting.
                 if verbose:
                     print(
-                        f"Task {task_index + 1}: fresh student optimizer | "
-                        f"{len(generative_x)} training examples | {task_steps} batches/epoch | "
-                        f"{epochs * task_steps} maximum updates"
+                        f"Task {task_index + 1} started a fresh student optimizer\n"
+                        f"  {len(generative_x):,} training examples  |  {task_steps:,} batches per epoch  |  "
+                        f"up to {epochs * task_steps:,} updates", 
+                        flush=True
                     )
 
             fit_started = time.perf_counter()
@@ -5104,8 +5215,11 @@ def _run_continual_tasks(
                 }
                 # Delayed replay is consumed by a different task from its source.
                 if verbose:
-                    print(f"Task {task_index + 1} generating {count} semantic replay images "
-                          f"for task {target_task_index + 1} ({semantic_timing})", flush=True)
+                    print(
+                        f"Generating {count:,} semantic replay images for task {target_task_index + 1}\n"
+                        f"  Source  Task {task_index + 1}, {semantic_timing.replace('_', ' ')}", 
+                        flush=True
+                    )
                 generated_images = _sample_diffusion_replay(
                     generative_model, generated_labels, generation_batch_size, 
                     empty_samples=semantic_images[:0], verbose=verbose, seed=sample_seed
@@ -5482,19 +5596,20 @@ def _run_continual_tasks(
             checkpoint_paths.append(str(checkpoint_path))
             # Every completed hybrid boundary includes the ordinary and TMCL state.
             if semantic_trainer is not None and verbose:
-                print(f"Saved semantic consolidation task {task_index + 1} to {checkpoint_path}", flush=True)
+                print(f"Saved semantic consolidation for task {task_index + 1}\n  Checkpoint  {checkpoint_path}", flush=True)
 
         # Verbose runs print the completed task's selected accuracy.
         if verbose:
-            # Label the reported trajectory as validation in development and test otherwise.
-            split_label = "validation" if experiment_phase == "development" else "test"
-            print(f"Task {split_label} accuracy: {acc:.4f}")
-
-            # Print the ensemble score only when ensemble evaluation ran.
-            if ensemble_acc is not None:
-                print(f"Task ensemble accuracy: {ensemble_acc:.4f}")
-
-            print(75*'-'+'\n')
+            print(f"\nTask {task_index + 1} complete  |  {selected_split.capitalize()} results")
+            ensemble_label = "Ensemble accuracy (mean across learned tasks)"
+            primary_label = ensemble_label if use_ensemble_accuracy else "Accuracy over examples from learned classes"
+            scores = [(primary_label, acc)]
+            # Show the optional ensemble alongside ordinary accuracy when it has its own score.
+            if ensemble_acc is not None and not use_ensemble_accuracy:
+                scores.append((ensemble_label, ensemble_acc))
+            for label, score in scores:
+                value = f"{score:.2%}" if np.isfinite(score) else "unavailable"
+                print(f"  {label}  {value}", flush=True)
 
     # Checkpoints keep full-width rows for continuation; public results cover evaluated tasks.
     if task_limit < len(internal_task_groups):
@@ -5532,10 +5647,17 @@ def _run_continual_tasks(
     ) if selected_validation_matrix else {}
     new_task_accuracy, old_task_accuracy = _task_accuracy_summaries(accuracy_matrix)
 
+    task_replay_metrics = replay_metric_history(task_resource_metrics)
+    # Direct and configured runs share one writer, including accuracy-only returns.
+    if replay_metrics_csv_path is not None:
+        replay_metrics_csv_path = str(write_replay_metrics_csv(task_replay_metrics, replay_metrics_csv_path))
+
     # Detailed callers receive models, matrices, histories, and recovery metadata.
     if return_details:
         return {
             **task_state, 
+            "task_replay_metrics": task_replay_metrics, 
+            "replay_metrics_csv_path": replay_metrics_csv_path, 
             "class_order": class_order[:int(boundaries[task_limit])], 
             "task_classes": original_task_groups[:task_limit], 
             "accuracy_matrix": accuracy_matrix, 
@@ -5598,14 +5720,18 @@ def continually_learn(
             Defaults to ``None``.
             None attaches no noise specialist.
         **kwargs (object): Direct-mode arguments documented by _run_continual_tasks,
-            including required class_num and load_dataset_fn. Empty by default; ignored when
-            config is supplied.
+            including required class_num and load_dataset_fn. Set replay_metrics_csv_path
+            to write a replay CSV in direct mode. Configured runs also write replay_metrics.csv
+            beside other tables when reporting.save_csv is enabled. Empty by default;
+            ignored when config is supplied.
 
     Returns:
         list[float] | dict[str, object]: Direct mode returns only accuracies unless
         return_details=True is passed. Config mode follows
         config.continually_learn.return_details; detailed output additionally includes the
-        common main pipeline's evaluations mapping.
+        common main pipeline's evaluations mapping. Detailed results in either mode include
+        task_replay_metrics, a list in task order. Each dictionary contains the enabled
+        measurements for replay generated at that task. Tasks without measurements use {}.
 
     Raises:
         ValueError: A supplied configuration selects a non-continual task. Other

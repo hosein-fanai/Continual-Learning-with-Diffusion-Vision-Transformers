@@ -66,6 +66,30 @@ def _sparse_labels(labels: tf.Tensor) -> tf.Tensor:
         return tf.identity(targets)
 
 
+def classifier_accuracy_inputs(labels: tf.Tensor, predictions: tf.Tensor) -> tuple[tf.Tensor, tf.Tensor]:
+    """Validate sparse targets and aligned score columns before measuring agreement."""
+
+    targets = _sparse_labels(labels)
+    scores = tf.convert_to_tensor(predictions)
+    # Preserve score precision so accumulator dtype cannot change an argmax decision.
+    if scores.dtype.is_floating:
+        scores = tf.debugging.check_numerics(scores, "Classifier scores must be finite.")
+    # Integer scores are finite; other dtypes do not represent class logits or probabilities.
+    elif not scores.dtype.is_integer:
+        raise TypeError("Classifier scores must have a real numeric dtype.")
+    checks = [
+        tf.debugging.assert_rank(scores, 2), 
+        tf.debugging.assert_positive(tf.shape(scores)[1]), 
+        tf.debugging.assert_equal(
+            tf.shape(targets)[0], tf.shape(scores)[0], 
+            message="labels and predictions must contain the same number of examples."
+        ), 
+        tf.debugging.assert_less(targets, tf.cast(tf.shape(scores)[1], tf.int64))
+    ]
+    with tf.control_dependencies([targets, scores] + [check for check in checks if check is not None]):
+        return tf.identity(targets), tf.identity(scores)
+
+
 @register_canonical_keras_serializable()
 class ConditionalLabelConsistency(tf.keras.metrics.SparseCategoricalAccuracy):
     """Track agreement of sparse conditioning labels with classifier predictions.
@@ -194,25 +218,9 @@ class ConditionalLabelConsistency(tf.keras.metrics.SparseCategoricalAccuracy):
             An empty, correctly shaped batch contributes no observations.
         """
 
-        targets = _sparse_labels(y_true)
-        scores = tf.convert_to_tensor(y_pred)
-        # Preserve score precision so accumulator dtype cannot change an argmax decision.
-        if scores.dtype.is_floating:
-            scores = tf.debugging.check_numerics(scores, "Classifier scores must be finite.")
-        # Integer scores are finite; other dtypes do not represent class logits or probabilities.
-        elif not scores.dtype.is_integer:
-            raise TypeError("Classifier scores must have a real numeric dtype.")
-        checks = [
-            tf.debugging.assert_rank(scores, 2), 
-            tf.debugging.assert_positive(tf.shape(scores)[1]), 
-            tf.debugging.assert_equal(
-                tf.shape(targets)[0], tf.shape(scores)[0], 
-                message="labels and predictions must contain the same number of examples."
-            ), 
-            tf.debugging.assert_less(targets, tf.cast(tf.shape(scores)[1], tf.int64))
-        ]
+        targets, scores = classifier_accuracy_inputs(y_true, y_pred)
         # Both accumulators must wait for every validation, including in traced updates.
-        with tf.control_dependencies([targets, scores] + [check for check in checks if check is not None]):
+        with tf.control_dependencies([targets, scores]):
             super().update_state(targets, scores, sample_weight=sample_weight)
 
     def test_step(

@@ -19,6 +19,13 @@ from common.keras_registry import register_canonical_keras_serializable
 from common.metrics._features import FeatureBuffer
 
 
+def cubic_kernel(left: tf.Tensor, right: tf.Tensor) -> tf.Tensor:
+    """Return all cubic polynomial kernel pairs for two floating feature matrices."""
+
+    width = tf.cast(tf.shape(left)[1], left.dtype)
+    return tf.pow(tf.matmul(left, right, transpose_b=True) / width + 1., 3)
+
+
 @register_canonical_keras_serializable()
 class KID(FeatureBuffer):
     """Compute Kernel Inception Distance over every stored observation.
@@ -180,7 +187,7 @@ class KID(FeatureBuffer):
             """
 
             block = left[offset:offset + self.block_size]
-            kernel = tf.pow(tf.matmul(block, right, transpose_b=True) / self.feature_dim + 1., 3)
+            kernel = cubic_kernel(block, right)
             return offset + self.block_size, total + tf.reduce_sum(kernel)
 
         _, total = tf.while_loop(
