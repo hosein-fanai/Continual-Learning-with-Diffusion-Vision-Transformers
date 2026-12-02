@@ -433,7 +433,8 @@ def prepare_notebook(
             the repository, and may install packages under the selected policy.
 
     Raises:
-        ValueError: checkout_name would escape its destination directory.
+        ValueError: checkout_name is empty or is not a single directory name,
+            or the runtime argument or CONTINUAL_RUNTIME selects an unknown provider.
         RuntimeError: Cloning fails, a destination is incomplete, or dependency
             preparation requires a different/restarted interpreter.
         OSError: Checkout paths or the requirements manifest cannot be accessed.

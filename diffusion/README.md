@@ -19,7 +19,7 @@ Models support class growth through the wrapper's task-boundary reconstruction.
 Direct `network.add_class()` on a built model remains unsupported. Progressive
 depth growth uses the existing `add_depths()` API and retains trained layers;
 wrappers also preserve optimizer state and existing EMA values. See
-[compatibility notes](../compatibility_migration.md).
+[progressive depth API](models/transformer/README.md#progressive-depth-api).
 
 Its existing package-level public exports are lazy and cached. Imports such as
 `from diffusion import DiffusionModel, UNet` keep the same API while a plain
@@ -146,7 +146,11 @@ classifier optimizers. Use a separate raw network instance for each wrapper.
 The [convolution model guide](models/convolution/README.md) documents feature
 routing, classifier returns, progressive branch growth, and training calls.
 
-`DiffusionClassifierV2` requires CFG. Its classifier train/test noising caps
+`DiffusionClassifierV2.fit(gen_kwargs, clf_kwargs)` runs the generator and
+classifier sequentially and returns a merged metric-history dictionary.
+`fit_joint(x=dataset, epochs=...)` computes both objectives per batch and
+returns a Keras `History`. Each variable group uses its own optimizer in both
+training modes. `DiffusionClassifierV2` requires CFG. Its classifier train/test noising caps
 mean clean timestep 0 for `None`, the full horizon for `-1`, or an exclusive
 `[0, cap)` draw for a positive cap; they do not inherit a progressive
 generator's current lower bound. Call `evaluate_generator`,

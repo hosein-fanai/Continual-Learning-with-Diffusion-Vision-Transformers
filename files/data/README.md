@@ -34,4 +34,12 @@ NPZ container while retaining the public `.npy` filename convention. The
 dataset loaders can read these legacy feature artifacts after migration. They infer the
 class count by looking for `mnist_`, `fmnist_`, `cifar10_`, or `cifar100_` in
 the feature path, so preserve the matching marker when adding compatible
-files. These artifacts are large inputs, not generated test fixtures.
+files.
+
+Each split must contain one numeric feature row per image. The loader
+reconstructs labels using the saved split seed and validation fraction, or
+seed 42 and a 20% validation fraction for older archives without metadata.
+It raises `ValueError` on a row-count mismatch. Matching counts cannot
+detect shuffled features, so keep the extraction order intact. The loader
+recombines the saved training and validation rows before applying the
+requested experiment split.

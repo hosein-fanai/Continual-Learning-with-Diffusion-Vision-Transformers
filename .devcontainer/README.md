@@ -30,9 +30,11 @@ devcontainer exec --workspace-folder . /usr/bin/python -m unittest discover -s s
 devcontainer exec --workspace-folder . /usr/bin/python common/test.py
 ```
 
-Run tests in separate processes: they reset Keras and random state. The registry
-runs the complete model/layer self-tests; start with a focused module when
-debugging. Verify installed versions rather than relying on the image tag.
+Run tests in a separate process because they reset Keras and random state.
+`common/test.py` checks source contracts and class registration, runs the
+registered embedded checks, then discovers the maintained test directories.
+Start with a focused module when debugging. Verify installed versions with
+`python -c "import tensorflow as tf, keras; print(tf.__version__, keras.__version__)"`.
 
 To validate the recipe separately while preserving an existing notebook
 container, build a new image from the repository root:
@@ -87,6 +89,6 @@ before testing. For a manually created container without those labels, verify
 the exact mount, installed packages, and image identity independently, and record
 that difference in the execution evidence.
 
-See the [compatibility guide](../compatibility_migration.md),
+See the [repository validation commands](../README.md#validation),
 [TensorFlow Docker documentation](https://www.tensorflow.org/install/docker),
 and [Dev Containers CLI documentation](https://code.visualstudio.com/docs/devcontainers/devcontainer-cli).

@@ -597,10 +597,10 @@ class VAEClassifier(VariationalAutoencoder):
         """Fit with decoder-accuracy monitoring from the attached classifier.
 
         Args:
-            x (numpy.ndarray | tf.Tensor): Samples shaped
-                ``[samples, data_dim]``.
-            y (numpy.ndarray | tf.Tensor): One-hot labels shaped
-                ``[samples, class_num]``.
+            x (numpy.ndarray | tf.Tensor): Numeric features shaped
+                ``[samples, data_dim]``. The VAE casts them to its compute dtype.
+            y (numpy.ndarray | tf.Tensor): Numeric one-hot labels shaped
+                ``[samples, class_num]``, with one row per feature vector.
             **kwargs (object): Options accepted by
                 :meth:`VariationalAutoencoder.train`: ``train_num``, ``epochs``,
                 ``batch_size``, ``shuffle_buffer``, ``seed``,
@@ -620,6 +620,8 @@ class VAEClassifier(VariationalAutoencoder):
         Raises:
             TypeError: If a reserved or unsupported training keyword is
                 supplied.
+            ValueError: If the input is empty, the label and sample counts
+                differ, or a training count is outside its supported range.
         """
 
         reserved = {"x", "y", "clf", "callbacks_monitor"}.intersection(kwargs)
@@ -659,6 +661,10 @@ def run_self_tests() -> dict[str, str]:
     Returns:
         dict[str, str]: ``{"VAEClassifier": "passed"}`` after every assertion
         succeeds.
+
+    Raises:
+        AssertionError: A model result differs from the expected contract
+            or a deliberately invalid input is accepted.
     """
 
     from pathlib import Path

@@ -6,7 +6,18 @@ keyword overrides for the dataclasses in
 tree; omitted sections and fields keep their dataclass defaults. Unknown keys
 are rejected by the corresponding dataclass constructor.
 Loading uses safe YAML constructors and rejects duplicate explicit mapping keys
-at every nesting level; ordinary YAML `<<` merge overrides remain supported.
+at every nesting level. Ordinary YAML `<<` merge overrides remain supported.
+
+To see which value an experiment will use, inspect the object returned by
+`load_config(path)`. Calling `load_config()` gives the dataclass defaults.
+Loading the supplied `default.yaml` applies that example's explicit choices.
+The model and data factories then resolve settings that depend on the dataset
+or wrapper, such as a cosine schedule's length in **batches**. An ordinary
+configured run writes the resolved values to its output `config.yaml` when
+configuration saving is enabled. For field-by-field help use
+`help(type(config.training))` on your loaded config. For semantic phase
+budgets, block selection and objective weights, use `help(TMCLSettings)`
+after importing it from `semantic_consolidation`.
 
 The top-level sections are:
 
@@ -296,5 +307,6 @@ this paired `config.yaml` even when `save_config_=False`. Curriculum saving
 rewrites the final constructor mapping. The supported progressive-depth API
 preserves built layers and their weights under native Keras 3; classifier growth
 from `clf_depth=0` remains unsupported. Raw post-build `add_class()` is also
-unsupported; class expansion uses the wrapper's reconstruction path. See the
-[compatibility guide](../../compatibility_migration.md).
+unsupported. The wrapper reconstructs class-dependent layers when expanding
+the vocabulary. See the [continual learner guide](../../common/README.md#continual-learning)
+and the [progressive depth API](../../diffusion/models/transformer/README.md#progressive-depth-api).

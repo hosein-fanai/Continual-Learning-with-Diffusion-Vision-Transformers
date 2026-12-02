@@ -18,9 +18,10 @@ utils.init()
 
 It changes the working directory to the checkout root, adds the root and
 `files/notebooks` to `sys.path` without duplicate entries, and then imports
-TensorFlow. It returns
-`None` and leaves device, memory, dtype, and seed settings to the runtime setup.
-Hosted notebooks run their shared setup cell before calling it.
+TensorFlow. It returns `None`. By default it leaves GPU memory configuration
+to TensorFlow. Call `utils.init(gpu_mem_limit=4096)` before device initialization
+to request a 4096 MB logical-device limit on the first physical GPU. Hosted
+notebooks run their shared setup cell before calling it.
 
 ## Recommended workflow
 
@@ -124,8 +125,8 @@ preserves their values. VAE models use `"standardize"`
 with a `tanh` reconstruction, `"min-max"` with `sigmoid`, and `"normalize"`
 with a linear reconstruction when no loader preprocessing mode is supplied.
 
-For `training.task="continual"`, `get_datasets` returns the selected loader so
-the learner can create class-specific datasets for each task.
+For `training.task="continual"`, `get_datasets` returns `(loader, None)`.
+The learner calls the loader to create the class-specific datasets for each task.
 
 `save_samples(..., ".npy")` writes homogeneous numeric arrays as ordinary NPY
 and heterogeneous numeric feature splits as an ordered, non-pickled NPZ
@@ -174,6 +175,10 @@ backbone with `conv_base_name` (case-insensitive): `Xception` (default),
 `ValueError` before a model or weights download is started.
 
 ```python
+from common.config import Config
+from common.model_builder import get_model
+
+
 # Legacy keyword API: train the new head with a frozen base first.
 classifier = get_model(
     10, model_type="pretrained", conv_base_name="EfficientNetV2L", 
@@ -568,7 +573,7 @@ independently with the master seed, or specified exactly with `class_order` and
 - a bounded `ReplayBuffer`;
 - conditional VAE replay;
 - diffusion replay;
-- attached VAE/diffusion classifiers;
+- an expanding external classifier for VAE replay or the attached diffusion classifier;
 - previous-task student distillation and optional timestep-ensemble evaluation.
 
 The learner registers each task's complete class vocabulary before sampling
@@ -578,6 +583,14 @@ V2 automatically runs its generator and classifier phases;
 accuracy and its task matrix use the same predictions. Ensemble accuracy is
 task-balanced, and singleton-first classification scores remain unavailable
 until at least two classes have been introduced.
+
+For TMCL with an attached DiT classifier, set `semantic_consolidation.enabled`
+to `true`. With the default `method: hybrid`, each task runs ordinary fitting
+then semantic training. With `hybrid_v2`, the first fit can include the
+view-invariance loss and later tasks start with acquisition. With
+`standalone`, `main(config)` returns session records, checkpoint paths and
+frozen-readout evaluations. See the [TMCL schedules](../semantic_consolidation/README.md#continual-dit-clf-schedules)
+for phase ordering and objective weights.
 
 Set `continually_learn.replay_generation_batch_size` to choose how many images
 diffusion generates per sampling call. The default `None` uses `dataset.batch_size`.
@@ -689,10 +702,9 @@ contains raw/EMA, classifier/replay and teacher state, optimizer slots, replay
 contents and RNG, global/local RNG state, the task cursor, resolved schedule,
 and metric histories. `resume_from` accepts either the checkpoint root or one
 committed task directory. Ordinary task-only checkpoints rerun an interrupted
-task from the preceding boundary; the semantic adapter can additionally enable
-optimizer-step progress through its `checkpoint_interval` setting. Reload the
-immutable `input_config.yaml`, not the final artifact-
-resolved `config.yaml`, when resuming. With CSV reporting enabled, the run writes long-form epoch/task
+task from the preceding boundary. Hybrid TMCL also resumes at completed task
+boundaries. To resume, reload the original `input_config.yaml`.
+With CSV reporting enabled, the run writes long-form epoch/task
 metrics, accuracy matrices, the resolved schedule, and summaries beside its
 other artifacts. TensorBoard uses task/class/phase namespaces. Setting
 `use_ensemble_accuracy=True` makes the ensemble accuracy matrix, rather than
@@ -709,9 +721,9 @@ retained declaration require their original artifact through the lower-level
 learner API; the Config factory does not regenerate a substitute. Direct
 artifact callers continue to own and preserve their supplied artifact.
 
-The learner's experiment descriptor is now version **6**. Older task-boundary
-descriptors cannot resume into the corrected training semantics; historical
-checkpoints and weight-only loading remain unchanged. Conditional VAE task
+The learner's experiment descriptor uses schema **7**, which authenticates
+wrapper-owned diffusion image coordinates. Resuming requires a matching
+descriptor. Conditional VAE task
 seed, reparameterization seed and observed classes are authenticated and
 restored before topology validation, independently of the initial model seed.
 
@@ -727,21 +739,14 @@ authenticates that configuration, saves the side state in its existing committed
 checkpoint, and restores it before random generators and the next task. An
 optional `validate_task_checkpoint_state(state, completed_tasks, class_count)`
 hook validates owner state before live TensorFlow reconstruction or runtime
-reseeding. The semantic adapter implements this preflight for its bank,
-controller and observer state. The low-level TensorFlow loader takes a temporary
+reseeding. The low-level TensorFlow loader takes a temporary
 native checkpoint of existing destination dependencies and rolls them back if
 strict restoration fails. The public runner constructs a fresh destination.
 
-The [semantic module guide](../semantic_consolidation/README.md#resuming-training)
-describes optional joint/phase progress, scheduled replay and observer recovery.
-It reuses the ordinary checksummed writer and root selector. A root retains its
-initial restart boundary and at most two indexed intermediate snapshots beside
-immutable completed tasks. Corrupt advisory progress indexes do not hide valid
-completed boundaries. Positive intervals commit completed optimizer steps and
-epoch/fit boundaries; zero keeps the ordinary task-only path. Recovery resumes
-the last valid commit, so uncommitted work may be repeated. Recorded I/O and
-committed active-time segments are reported separately; downtime and unknown
-work from failed attempts are not fabricated.
+Hybrid TMCL stores its modulation bank, projectors, semantic optimizer state
+and any pending generated replay with the ordinary task checkpoint. Standalone
+TMCL saves its own session checkpoints. See the [TMCL readout and recovery
+guide](../semantic_consolidation/README.md#readout-recovery-and-supported-scope).
 
 Strict checkpoint runs also authenticate behavior-defining callbacks.
 `LearningRateScheduler` supports pure Python schedules with immutable captured
@@ -750,8 +755,7 @@ A changed closure value changes the recovery identity. Opaque or mutable
 dependencies require a declarative configured schedule. Built-in per-fit
 EarlyStopping and ReduceLROnPlateau behavior is preserved; model/optimizer state
 is restored and those callbacks reset at the next fit as in uninterrupted
-execution. Optional semantic mid-fit recovery also restores their saved counters
-and best weights within that fit. Opaque callbacks remain usable in runs without checkpointing.
+execution. Opaque callbacks remain usable in runs without checkpointing.
 
 Custom callbacks for strict recovery must implement JSON-compatible
 `get_recovery_config()` and either declare

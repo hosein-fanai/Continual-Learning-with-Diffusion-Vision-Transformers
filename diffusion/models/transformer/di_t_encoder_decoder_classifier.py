@@ -89,7 +89,8 @@ class DiTEncoderDecoderClassifier(DiTEncoderDecoder, DiTClassifier):
                 head. For noise-based classification the parent validation is satisfied during
                 initialization without retaining or building its otherwise unused output layer. Defaults
                 to ``None``.
-            decoder_kwargs (dict[str, object] | None): :class:`DiTDecoder` arguments. Encoder feature
+            decoder_kwargs (dict[str, object] | None): :class:`DiTDecoder` arguments. Defaults to
+                ``None``, which supplies no decoder overrides. Encoder feature
                 dimensions and grids are derived from the actual classifier encoder; explicitly supplied
                 metadata must match. Shared image, class, timestep, patch, token-width, and
                 condition-width settings default to the encoder values. Decoder symbolic building is
@@ -100,9 +101,9 @@ class DiTEncoderDecoderClassifier(DiTEncoderDecoder, DiTClassifier):
                 be true. Configure KL bottlenecks and token regularizers on the encoder, where unchanged
                 classifier wrappers read their loss metadata. ``cond_dim`` must match when an active
                 encoder condition is shared with the decoder; any decoder timestep/label tables must cover the encoder
-                ID ranges. Feature-width merges and encoder features used as cross- attention queries
+                ID ranges. Feature-width merges and encoder features used as cross-attention queries
                 require matching encoder/decoder class and distillation token settings; attention values
-                may differ in length. Defaults to ``None``.
+                may differ in length.
             build (bool): Build a four-input symbolic graph immediately. ``False`` defers it until Keras
                 first calls the model or until :meth:`build` is invoked explicitly. Defaults to
                 ``True``.

@@ -11,7 +11,10 @@ import numpy as np
 
 
 def _file_sha256(path: Path) -> str:
-    """Authenticate an entire configuration or weights artifact in bounded chunks."""
+    """Authenticate an entire configuration or weights artifact in bounded chunks.
+
+    Read path in binary mode and return the hexadecimal SHA-256 digest.
+    """
 
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -39,7 +42,16 @@ class PretrainedReplayGenerator:
     """
 
     def __init__(self, config_path: str | Path, verbose: bool = False) -> None:
-        """Load exact wrapper weights and bind the artifact and class identities."""
+        """Load exact wrapper weights and bind the artifact and class identities.
+
+        config_path identifies a generation or joint-training YAML and its complete
+        .weights.h5 wrapper artifact. Relative weights paths resolve beside the YAML.
+        The default verbose=False suppresses restoration, model-summary and sampling
+        messages. The generator samples from the YAML's evaluation branch, requires a
+        fixed natural class-to-column map and returns RGB pixels. ValueError identifies
+        an incompatible artifact, vocabulary or image transform. TypeError indicates
+        that the factory returned a different model type.
+        """
 
         from common.config import load_config, normalize_training_task
         from common.dataloader import get_dataset_spec
@@ -122,9 +134,13 @@ class PretrainedReplayGenerator:
     def sample(self, labels: np.ndarray, batch_size: int, seed: int) -> np.ndarray:
         """Generate raw RGB rows for explicit external labels without training weights.
 
-        The caller supplies only previously learned class IDs. Counts and class
-        balancing belong to the experiment's existing replay configuration.
-        Empty requests return an empty correctly shaped array without sampling.
+        Pass labels as a one-dimensional integer array of original dataset IDs.
+        The caller selects and balances the previously seen classes. batch_size is
+        the positive maximum number of rows sampled together. For a nonempty request,
+        seed resets the generator's private draws before sampling. The result is
+        float32 [N,H,W,3] in raw [0,255] coordinates in request order. Empty integer
+        labels return an empty array of that geometry without consuming sampler state.
+        Unknown IDs, invalid batch size or seed, and invalid pixels raise ValueError.
         """
 
         from common.learner import _sample_diffusion_replay

@@ -202,8 +202,8 @@ class DiffusionClassifier(DiffusionModel):
             barlow_loss_coef (float): Optional training-only multiview Barlow
                 coefficient on clean, null-conditioned native RGB DiT classifier
                 features. Uses four views, scale 0.1 and redundancy weight 0.005,
-                without a new projector. V1 adds it to the joint update; V2 adds
-                it only to its discriminator update. Zero creates no Barlow
+                without a new projector. It contributes to V1 joint training,
+                the V2 discriminator phase and the V2 combined fit. Zero creates no Barlow
                 stream or tracker and performs no extra forward pass. Defaults to 0.
             clf_old_class_loss_weight (float): Nonnegative relative weight of
                 previous-task class rows in primary training cross-entropy.
@@ -3136,7 +3136,12 @@ class DiffusionClassifier(DiffusionModel):
 
 
         def update_coefficients(epoch: int, logs: dict | None = None) -> None:
-            """Switch constant multipliers and rebuild captured train/test graphs."""
+            """Use the zero-based ``epoch`` to select the warmup coefficients.
+
+            Rebuild captured train/test graphs when the warmup state changes.
+            The Keras hook accepts ``logs=None`` by default. Metrics do not
+            affect the epoch-based switch.
+            """
 
             nonlocal warmup_active
 
@@ -3157,13 +3162,21 @@ class DiffusionClassifier(DiffusionModel):
 
 
         def begin_warmup(logs: dict | None = None) -> None:
-            """Apply warmup after dataset preparation and before user callbacks."""
+            """Apply the starting epoch's coefficients before user callbacks.
+
+            The Keras training-begin hook accepts ``logs=None`` by default.
+            Only the initial epoch is needed to choose the starting values.
+            """
 
             update_coefficients(initial_epoch)
 
 
         def restore_coefficients(logs: dict | None = None) -> None:
-            """Restore entry tensors and discard graphs capturing temporary values."""
+            """Restore entry coefficients and discard cached train/test graphs.
+
+            Keras may pass final metrics in ``logs`` (default None). The same
+            unconditional restore runs without metrics during cleanup.
+            """
 
             for name, value in original_coefficients.items():
                 setattr(self, name, value)
@@ -4283,9 +4296,22 @@ class DiffusionClassifier(DiffusionModel):
     ) -> tf.Tensor:
         """Compute four-view Barlow loss on the final classifier features.
 
-        Images are in model coordinates. Each augmented view uses timestep zero
-        and CFG-null conditioning. Pass ``network_name="ema"`` to select EMA
-        features. The default uses the raw network.
+        Supply a batch of RGB images [B,H,W,3] already in model coordinates.
+        The native DiT classifier must have CFG enabled and use standardize or
+        min-max preprocessing. Each view is encoded at timestep zero with a
+        null condition. The native classifier feature extractor pools the
+        last classifier features before the classifier output layer.
+
+        Args:
+            model_images: Floating image batch prepared for this wrapper.
+            seed: Integer scalar or two-element integer seed for drawing four views.
+            training: Forwarded to the classifier and its pooling layer.
+            **network_options: Set ``network_name="ema"`` for the EMA branch.
+                The default is ``"raw"``.
+
+        Returns:
+            tf.Tensor: Scalar float32 view-invariance loss before applying
+            ``barlow_loss_coef``.
         """
 
         from semantic_consolidation.augmentation import consolidation_views
@@ -4329,15 +4355,37 @@ class DiffusionClassifier(DiffusionModel):
     ) -> dict[str, tf.Tensor]:
         """Return primary noise/clean CE/optional Barlow for an externally owned tape.
 
-        Images use model coordinates and labels use native output columns.
-        Pass ``network_name="ema"`` to use EMA for every component. The default
-        uses the raw network. Corruption uses stateless draws from the supplied
-        seed and respects the configured training timestep range and CFG settings.
-        The returned components are unweighted. Their sum in ``loss`` uses
-        noise_loss_coef, clf_loss_coef and barlow_loss_coef. This objective
-        excludes KD, image/token/KL auxiliaries, old-class weighting, row masks
-        and ensemble replacement. Native layers honor ``training``. The caller
-        owns gradient application, metric updates and EMA updates.
+        The denoiser uses stateless corruption with the configured training
+        timestep bounds and CFG dropout. The classifier sees clean images at
+        timestep zero with a null condition, including for wrappers whose
+        ordinary classifier fit uses noisy images. Distillation, old-class
+        weighting, row masks, token/image/KL losses and ensemble replacement
+        belong to the full training step. The caller owns gradient application,
+        metric updates and EMA updates.
+
+        Args:
+            model_images: Images [B,H,W,C] in model coordinates, cast to the
+                policy variable dtype.
+            classes: Integer [B] with zero-based native output-column IDs.
+                Map external class IDs before calling a dynamically grown model.
+            seed: Integer scalar or two-element integer seed for corruption,
+                label dropout and optional Barlow views.
+            training: Forwarded to the selected network's layers.
+            **network_options: Set ``network_name="ema"`` to use EMA for every
+                component. The default uses the raw network.
+
+        Returns:
+            dict[str, tf.Tensor]: Policy-variable-dtype scalars. ``noise_loss``,
+            ``classifier_loss`` and ``barlow_loss`` are unweighted; ``loss``
+            sums them with their configured coefficients. Disabled Barlow
+            returns zero.
+
+        Raises:
+            ValueError: This objective requires CFG, epsilon prediction and
+                integer class columns. A nonzero Barlow coefficient also
+                requires a supported RGB DiT classifier.
+            tf.errors.InvalidArgumentError: Tensor ranks, batch sizes or
+                class-column indices fail the runtime assertions.
         """
 
         from semantic_consolidation.augmentation import _seed_pair

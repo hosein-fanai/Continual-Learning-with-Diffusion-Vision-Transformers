@@ -90,7 +90,8 @@ def orthogonal_projection_loss(
             with at least two positives and positive width D.
         negative_features (tf.Tensor): Finite nonzero feature rows [N, D],
             with at least one negative and the same feature width.
-        negative_weight (float): Multiplier for the negative-pair term.
+        negative_weight (float): Multiplier for the negative-pair term. Zero
+            leaves only the attraction between distinct positive examples.
             Defaults to 1.0, matching the official acquisition configuration.
         square_loss (bool): Select the official squared-pair variant instead
             of the default linear-positive/absolute-negative loss.
@@ -230,7 +231,11 @@ def multiview_barlow_loss(
 
 
 def _aligned_views(views: list[tf.Tensor] | tuple[tf.Tensor, ...]) -> list[tf.Tensor]:
-    """Validate aligned views for branch-normalized Barlow objectives."""
+    """Validate aligned views for branch-normalized Barlow objectives.
+
+    ValueError identifies a missing collection or fewer than two views. The tensors must
+    have identical finite [B,D] shapes and at least two rows.
+    """
 
     # Branch BatchNorm needs multiple examples and an explicit collection of views.
     if not isinstance(views, (list, tuple)) or len(views) < 2:
@@ -247,7 +252,11 @@ def _aligned_views(views: list[tf.Tensor] | tuple[tf.Tensor, ...]) -> list[tf.Te
 
 
 def _standardize_branch(matrix: tf.Tensor, epsilon: float) -> tf.Tensor:
-    """Apply source-equivalent population BatchNorm to one already checked branch."""
+    """Apply source-equivalent population BatchNorm to one already checked branch.
+
+    For each feature of matrix [B,D], divide the centered observations by
+    sqrt(batch_variance + epsilon). Return float32 values.
+    """
 
     mean, variance = tf.nn.moments(matrix, axes=[0], keepdims=True)
     normalized = (matrix - mean) * tf.math.rsqrt(variance + tf.cast(epsilon, tf.float32))
@@ -273,6 +282,25 @@ def barlow_twins_loss(
     The effective nonsynchronized source epsilon is 1e-5. This helper exposes
     it explicitly for independent mathematical checks. Distributed reduction
     is not implied. Source: pinned tmcl/nn/losses/barlow.py.
+
+    Args:
+        first_features (tf.Tensor): Finite [B, D] projections, B >= 2 and D >= 1.
+        second_features (tf.Tensor): Projections of the same examples in the
+            same order and shape. Both branches are cast to float32.
+        off_diagonal_weight (float): Multiplier on squared off-diagonal
+            correlations. Default 0.005. Zero keeps only diagonal errors.
+        scale (float): Multiplier on the combined scalar. Default 0.024.
+        normalization (str): ``per_branch`` (default) estimates moments for each
+            view independently. ``joint`` pools both views when estimating moments.
+        epsilon (float): Added to the population variance before inverse square
+            root. Default 1e-5.
+
+    Returns:
+        tf.Tensor: Scalar float32 loss differentiable through each input.
+
+    Raises:
+        ValueError: The normalization mode or static feature rank is invalid.
+        tf.errors.InvalidArgumentError: Shapes or values violate the feature contract.
     """
 
     first, second = _aligned_views([first_features, second_features])
@@ -309,6 +337,21 @@ def ghosh_barlow_loss(
     Redundancy uses the off-diagonal squared entries of M.T @ M / B once.
     This differs from the joint-normalized, view-summed multiview objective.
     No input is implicitly stopped. Source: tmcl/nn/losses/mv_barlow.py.
+
+    Args:
+        views (list | tuple): At least two finite [B, D] tensors with matching
+            rows and feature columns, B >= 2 and D >= 1. Computation uses float32.
+        off_diagonal_weight (float): Weight of the redundancy term on the
+            mean representation. Default 0.005. Zero disables this penalty.
+        scale (float): Multiplier on invariance plus weighted redundancy. Default 0.024.
+        epsilon (float): Added to each view's population variance. Default 1e-5.
+
+    Returns:
+        tf.Tensor: Float32 scalar differentiable through all input views.
+
+    Raises:
+        ValueError: Fewer than two views are supplied or the collection or rank is invalid.
+        tf.errors.InvalidArgumentError: Shapes differ or a matrix or result is nonfinite.
     """
 
     normalized = [_standardize_branch(value, epsilon) for value in _aligned_views(views)]
@@ -350,10 +393,29 @@ def state_invariance_loss(
     PNR's explicit pseudo-negative regularization, Cha et al., ICML 2024,
     https://proceedings.mlr.press/v235/cha24a.html.
 
-    Args are finite paired [B,D] view collections with B>=2. Modes and view
-    counts are structural identities; unsupported choices fail explicitly.
-    Source configuration defaults are lambda .0051 and scale .1 for SI,
-    independently of the VI/MI loss coefficients.
+    Args:
+        current_prediction_views (list | tuple): At least two current predictor
+            outputs, each a finite [B, D] tensor with B >= 2 and D >= 1.
+        frozen_views (list | tuple): Previous-session targets with identical
+            count, shapes and augmentation order.
+        method (str): ``cassle`` (default) aligns paired states. ``pnr`` also
+            applies the crossed-view cosine term.
+        objective (str): ``barlow`` (default) uses the first two pairs.
+            ``ghosh`` uses all pairs and requires four with PNR.
+        off_diagonal_weight (float): Redundancy weight in the paired correlation
+            objective. Default 0.0051.
+        scale (float): Multiplier on the paired correlation loss. Default 0.1.
+        negative_weight (float): Additional multiplier on the PNR cosine term.
+            Default 1.0. CaSSLe ignores it.
+        epsilon (float): Variance offset in the Barlow/Ghosh normalization. Default 1e-5.
+
+    Returns:
+        tf.Tensor: Scalar float32 loss with gradients to the participating
+            current views. Previous-session targets receive no gradients.
+
+    Raises:
+        ValueError: Modes or view collections/counts are incompatible.
+        tf.errors.InvalidArgumentError: Feature matrices are misaligned or nonfinite.
     """
 
     # Method identity controls whether pseudo-negative repulsion is present.

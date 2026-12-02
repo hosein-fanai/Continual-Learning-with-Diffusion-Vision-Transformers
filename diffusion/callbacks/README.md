@@ -129,7 +129,9 @@ For each returned key such as `noise_loss`, the callback writes
 array/tensor with separate `val_y`, following that wrapper's normal evaluation
 contract. Both populated and empty mappings supplied by Keras or a caller are
 updated in place. If the evaluator exposes `eval_both`, the callback enables
-it so V2 reports both generator and discriminator phases.
+it so V2 reports both split phases. Use this callback with V2's split fits.
+During `fit_joint`, pass `validation_data` to the fit for joint validation.
+The callback's split-phase request is incompatible with the active joint selector.
 
 Use the direct imports above or the lazy package exports
 `diffusion.ImageGenerator` and `diffusion.RawNetworkValidation`.

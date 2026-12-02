@@ -4,7 +4,8 @@ DiffusionClassifierV2 shares one raw/EMA network pair while assigning disjoint
 trainable groups to independent optimizers. Generator steps consume diffusion
 objectives; discriminator steps consume primary, token, KL, and teacher-target
 classifier objectives on null-conditioned clean or bounded-noise images.
-Phase-specific fit/evaluate APIs manage dispatch and preprocessing state.
+The split fit runs these phases sequentially. The combined ``fit_joint``
+entry point uses the joint classifier loss and steps both groups on each batch.
 
 Importing defines the wrapper; direct execution demonstrates its default
 compilation and a forward pass. Fitting mutates weights, optimizer slots, metric state, random streams,
@@ -768,7 +769,7 @@ class DiffusionClassifierV2(DiffusionClassifier):
         training: bool = False, 
         **kwargs: object
     ) -> tuple[tuple[object, object | None], ...]:
-        """Run denoiser predictions without executing the V2 classifier branch.
+        """Run the V2 denoiser, or the full classifier forward during a joint fit.
 
         Uses predict_noise when available and otherwise the network call interface.
         Classifier objectives run separately through predict_class in discriminator
@@ -795,14 +796,21 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 Defaults to ``'raw'``.
             training (bool): Mode forwarded to the selected denoiser.
                 Defaults to ``False``.
+            **kwargs (object): During joint training or validation,
+                ``return_logits`` is forwarded to the inherited classifier
+                forward. The denoiser-only path accepts no additional options.
 
         Returns:
             tuple: Three conditional/null pairs: (noises_c, noises_u),
             (regularizers_c, regularizers_u), and (latent_pairs_c, latent_pairs_u).
             Noise tensors are [B, H, W, C]. Without the second pass, noises_u and
             regularizers_u are None and latent_pairs_u is an empty list.
+            In joint mode the inherited classifier returns its complete tuple,
+            including the class predictions and optional logits.
 
         Raises:
+            TypeError: Extra keyword arguments were supplied on the denoiser-only
+                path, or joint mode received a keyword the classifier does not accept.
             ValueError: get_network rejects an unknown or unattached selector. Native denoiser
                 execution and full-return mapping/tuple-unpacking errors propagate.
         """
@@ -1243,7 +1251,21 @@ class DiffusionClassifierV2(DiffusionClassifier):
         return merged_dict
 
     def fit_joint(self, **kwargs: object) -> callbacks.History:
-        """Fit one shared denoising/classification loss, preserving both V2 optimizer groups."""
+        """Fit denoising and classification together on each training batch.
+
+        Both independent optimizers receive gradients of the same loss on
+        their respective variable groups. Validation supplied to this fit
+        uses the joint test step. The prior train and test selectors are
+        restored on return or on error.
+
+        Args:
+            **kwargs: Keyword arguments for the inherited classifier fit,
+                including ``x``, ``epochs``, ``validation_data`` and
+                ``denoiser_warmup_epochs``. Compile the wrapper before fitting.
+
+        Returns:
+            tf.keras.callbacks.History: Joint training and validation history.
+        """
 
         old_train, old_test = self._train_part, self._test_part
         self._switch_train_part("joint")
@@ -1256,7 +1278,12 @@ class DiffusionClassifierV2(DiffusionClassifier):
             self._switch_test_part(old_test)
 
     def _classifier_inputs(self, prepared: tuple[tf.Tensor, ...], training: bool) -> tuple[tf.Tensor, tf.Tensor]:
-        """Preserve V2's clean default in the combined fit when its training noise cap is absent."""
+        """Select images and timestep IDs from the ``prepared`` diffusion batch.
+
+        During joint ``training`` with a zero classifier noise cap, return the
+        clean images and all-zero timestep IDs. Otherwise use the parent
+        classifier's clean/noisy input selection for the current phase.
+        """
 
         # A missing V2 cap has always meant clean, timestep-zero classifier supervision.
         if self._train_part == "joint" and training and self.clf_train_noisified_max_timesteps == 0:
@@ -1449,10 +1476,10 @@ class DiffusionClassifierV2(DiffusionClassifier):
     ) -> dict[str, float]:
         """Evaluate one selected phase or both and merge result dictionaries.
 
-        A combined call evaluates the generator first and leaves the discriminator
-        selected afterward. With eval_both=True, None/empty test_part is allowed, but
-        an unknown nonempty selector is still rejected. Phase metric dictionaries
-        are preserved while collisions are prefixed in the returned mapping.
+        For split evaluation, an explicit phase selects its metrics and
+        ``eval_both=True`` runs generator then discriminator. Evaluating both
+        leaves the discriminator selected. During ``fit_joint``, validation
+        with the default arguments delegates to the inherited joint evaluator.
 
         Args:
             eval_both (bool): Evaluate generator then discriminator regardless of
@@ -1461,13 +1488,15 @@ class DiffusionClassifierV2(DiffusionClassifier):
             test_part (str | None): ``"generator"`` or ``"discriminator"``;
                 None reuses the most recently selected valid test phase.
                 Defaults to ``None``.
-            **kwargs (object): Forwarded to both phase evaluators.  ``return_dict=True``
-                is forced; other accepted keys include ``x``, ``y``,
+            **kwargs (object): Split-phase evaluation forces ``return_dict=True``.
+                Joint validation preserves the inherited setting. Accepted keys include ``x``, ``y``,
                 ``network_name``, ``batch_size``, ``verbose``, ``steps``, and
                 ``callbacks``.
 
         Returns:
-            dict[str, float]: Merged metrics; collisions are phase-prefixed.
+            Split-phase evaluation returns a metric dictionary. When both phases
+            are evaluated, colliding names are prefixed. Inside a joint fit,
+            Keras receives the inherited evaluator's result.
 
         Raises:
             ValueError: If ``test_part`` is invalid or no phase is selected
@@ -1888,7 +1917,8 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 contract.
 
         Returns:
-            dict[str, tf.Tensor]: Generator or discriminator metric mapping.
+            dict[str, tf.Tensor]: Metrics for the active generator, discriminator
+            or joint classifier step.
 
         Raises:
             ValueError: If neither phase was selected by a phase-specific fit
@@ -1932,7 +1962,8 @@ class DiffusionClassifierV2(DiffusionClassifier):
                 contract.
 
         Returns:
-            dict[str, tf.Tensor]: Generator or discriminator metric mapping.
+            dict[str, tf.Tensor]: Metrics for the active generator, discriminator
+            or joint classifier step.
 
         Raises:
             ValueError: If no known test phase is active.

@@ -109,10 +109,21 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
                  weight_decay: float = 0.004, beta_1: float = 0.9, beta_2: float = 0.999, 
                  epsilon: float = 1e-8, amsgrad: bool = False, name: str = "tmcl_adamw", 
                  **kwargs: object) -> None:
-        """Bind the reference epsilon with ordinary native AdamW configuration.
+        """Configure the reference AdamW update for float32 variables.
 
-        TMCL callers explicitly supply their experiment's learning rate and
-        weight decay. Additional native options remain framework-owned.
+        Args:
+            learning_rate: Nonnegative step size or Keras schedule, default 0.001.
+                A schedule reads the optimizer's shared iteration count.
+            weight_decay: Nonnegative decoupled decay coefficient, default 0.004.
+                Zero disables decay. TMCL callers supply their phase's value.
+            beta_1: First-moment retention in [0, 1), default 0.9.
+            beta_2: Second-moment retention in [0, 1), default 0.999.
+            epsilon: Positive denominator stabilizer, default 1e-8, added after
+                taking the square root of the bias-corrected second moment.
+            amsgrad: If True, keep a maximum second-moment slot per variable.
+                The default False uses the current second moment.
+            name: Keras optimizer name, default ``"tmcl_adamw"``.
+            **kwargs: Additional native Keras optimizer options, such as clipping.
         """
 
         super().__init__(
@@ -121,7 +132,14 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
         )
 
     def build(self, var_list: list[tf.Variable]) -> None:
-        """Create native moments and one checkpointed integer clock per parameter."""
+        """Create native moments and one checkpointed integer clock per parameter.
+
+        Supply every parameter this optimizer may update in ``var_list``, including
+        those that first receive gradients in a later phase. Each receives
+        float32 moments of its own shape and a scalar int64 update count.
+        Repeated builds preserve the slots. An initial build with a parameter
+        of another dtype raises ValueError.
+        """
 
         # Repeated builds must preserve both native slots and parameter update counts.
         if self.built:
@@ -136,7 +154,17 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
 
     def rebind_after_growth(self, variables: list[tf.Variable], sources: dict[int, tf.Variable], 
                             modules: list[tf.keras.layers.Layer]) -> TMCLAdamW:
-        """Restore Adam state to rebuilt native parameters and unchanged projection heads."""
+        """Restore Adam state to rebuilt native parameters and unchanged projection heads.
+
+        ``variables`` gives the new float32 parameter list. In ``sources``,
+        map each replaced variable's Python identity to its pre-growth variable.
+        Unchanged variables map to themselves by default. The Keras root layers
+        in ``modules`` identify biases and normalization parameters for decay exclusions.
+        The returned optimizer preserves the shared iteration count, per-variable
+        counts and old moments. Added coordinates start with zero moments.
+        Missing or duplicate successors, rank changes and shrinking shapes raise
+        ValueError. An unregistered source variable can fail optimizer lookup.
+        """
 
         replacement = type(self).from_config(self.get_config())
         replacement.exclude_from_weight_decay(var_list=tmcl_weight_decay_exclusions(variables, modules))
@@ -174,6 +202,11 @@ class TMCLAdamW(tf.keras.optimizers.AdamW):
         missing gradients before decay and this method; supplied zero gradients
         still advance their parameter clock and update moments. Group iterations
         remain untouched here so learning-rate schedules retain their own clock.
+
+        ``gradient`` is a dense tensor matching the shape of the registered
+        float32 ``variable``, or IndexedSlices with that dense shape.
+        ``learning_rate`` is the current scalar step size. The method updates
+        the variable and its slots in place and returns None.
         """
 
         gradient = tf.cast(tf.convert_to_tensor(gradient), variable.dtype)
@@ -219,7 +252,20 @@ class TMCLSGD(tf.keras.optimizers.SGD):
     def __init__(self, learning_rate: float | tf.keras.optimizers.schedules.LearningRateSchedule = 0.01, 
                  momentum: float = 0.9, nesterov: bool = False, weight_decay: float | None = None, 
                  name: str = "tmcl_sgd", **kwargs: object) -> None:
-        """Bind the supported zero-decay, zero-dampening reference probe update."""
+        """Configure zero-dampening SGD for the float32 linear readout.
+
+        Args:
+            learning_rate: Nonnegative step size or Keras schedule, default 0.01.
+                The current value scales the entire update direction.
+            momentum: Fraction in [0, 1] of the previous gradient buffer
+                retained at each update, default 0.9. Zero gives ordinary SGD.
+            nesterov: If True, add momentum times the updated buffer to the
+                current gradient. The default False uses the updated buffer itself
+                when momentum is enabled.
+            weight_decay: None (default) or zero. Nonzero decay raises ValueError.
+            name: Keras optimizer name, default ``"tmcl_sgd"``.
+            **kwargs: Additional native Keras optimizer options.
+        """
 
         # Nonzero native SGD decay is a different optimization equation.
         if weight_decay is not None and weight_decay != 0.:
@@ -230,7 +276,11 @@ class TMCLSGD(tf.keras.optimizers.SGD):
         )
 
     def build(self, var_list: list[tf.Variable]) -> None:
-        """Create native momentum slots only for the supported float32 readout."""
+        """Create native momentum slots only for the supported float32 readout.
+
+        var_list gives the parameters of the linear readout. A non-float32 parameter
+        raises ValueError.
+        """
 
         # The readout reference and its state tests use float32 parameter buffers.
         if any(tf.as_dtype(variable.dtype) != tf.float32 for variable in var_list):
@@ -239,7 +289,14 @@ class TMCLSGD(tf.keras.optimizers.SGD):
 
     def update_step(self, gradient: tf.Tensor | tf.IndexedSlices, variable: tf.Variable, 
                     learning_rate: tf.Tensor) -> None:
-        """Apply the current rate to a native slot containing unscaled gradients."""
+        """Apply the current rate to a native slot containing unscaled gradients.
+
+        ``gradient`` is dense with the shape of the registered float32
+        ``variable``, or IndexedSlices with that dense shape. Repeated sparse
+        indices are summed during densification. The scalar ``learning_rate``
+        scales the step. The method updates the variable and any momentum
+        slot in place and returns None.
+        """
 
         gradient = tf.cast(tf.convert_to_tensor(gradient), variable.dtype)
         rate = tf.cast(learning_rate, variable.dtype)

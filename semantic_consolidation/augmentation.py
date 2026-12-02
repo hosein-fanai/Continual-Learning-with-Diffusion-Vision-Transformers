@@ -140,7 +140,20 @@ def _uniform(stream: int, seed: tf.Tensor, shape: object = ()) -> tf.Tensor:
 
 
 def native_image_shape(network: object) -> tuple[int, int, int]:
-    """Resolve supported NHWC geometry from the actual native network contract."""
+    """Resolve supported NHWC geometry from the actual native network contract.
+
+    Args:
+        network: Native model exposing image_size and channels, or a built
+            adapter model exposing input_shape including the batch dimension.
+
+    Returns:
+        tuple[int, int, int]: Positive height, width and channel count for a
+            three-channel image or exactly (28, 28, 1) for grayscale MNIST.
+
+    Raises:
+        ValueError: A dimension is unknown, nonpositive, or incompatible with
+            the supported RGB/MNIST geometry.
+    """
 
     # Native DiT stores its square geometry explicitly; small adapter fixtures expose input_shape.
     if hasattr(network, "image_size") and hasattr(network, "channels"):
@@ -592,7 +605,11 @@ def _consolidation_view(
 
 
 def _mnist_translation(pixels: tf.Tensor, seed: tf.Tensor) -> tf.Tensor:
-    """Translate each MNIST image by integer offsets in [-2,2], padding with black."""
+    """Translate each MNIST image by integer offsets in [-2,2], padding with black.
+
+    pixels is a float32 [N,28,28,1] batch. The stateless two-integer seed selects
+    independent offsets for each image.
+    """
 
     offsets = tf.random.stateless_uniform(
         (tf.shape(pixels)[0], 2), seed, minval=0, maxval=5, dtype=tf.int32
@@ -600,7 +617,10 @@ def _mnist_translation(pixels: tf.Tensor, seed: tf.Tensor) -> tf.Tensor:
     padded = tf.pad(pixels, [[0, 0], [2, 2], [2, 2], [0, 0]])
 
     def crop(row: tuple[tf.Tensor, tf.Tensor]) -> tf.Tensor:
-        """Extract the native-sized translated window without interpolation or reflection."""
+        """Extract the native-sized translated window without interpolation or reflection.
+
+        Each row pairs a padded image with its two-dimensional crop offset.
+        """
 
         image, offset = row
         return tf.slice(image, [offset[0], offset[1], 0], [28, 28, 1])
@@ -609,7 +629,11 @@ def _mnist_translation(pixels: tf.Tensor, seed: tf.Tensor) -> tf.Tensor:
 
 
 def _mnist_view(pixels: tf.Tensor, policy: str, seed: tf.Tensor) -> tf.Tensor:
-    """Apply the selected digit policy without introducing mirrors or aggressive crops."""
+    """Apply the selected digit policy without introducing mirrors or aggressive crops.
+
+    pixels is a float32 [N,28,28,1] batch and seed fixes translation and optional
+    rotation. An unknown policy raises ValueError.
+    """
 
     # Named policies prevent silently interpreting unsupported augmentation recipes.
     if policy not in ("translate", "translate_rotate"):
@@ -651,11 +675,12 @@ def acquisition_augmentation(images: tf.Tensor, seed: int | tf.Tensor, wrapper: 
             A scalar becomes an int64 seed pair with a zero second word.
             Derive this required seed from the phase and optimizer step for
             reproducible training and recovery.
-        wrapper (object | None): Required for MNIST to convert black padding
+        wrapper (object | None): Defaults to None. Required for MNIST to convert black padding
             through the configured standardize or min-max model coordinates.
             RGB acquisition preserves its original wrapper-independent flips.
-        mnist_augmentation (str): translate by at most two pixels, optionally
-            followed by rotation up to ten degrees when translate_rotate is selected.
+        mnist_augmentation (str): ``translate`` (default) shifts each digit by
+            at most two pixels along each axis. ``translate_rotate`` adds a
+            rotation of up to ten degrees after translation. RGB ignores this setting.
 
     Returns:
         tf.Tensor: Images with the input geometry and declared model coordinates.
@@ -665,7 +690,8 @@ def acquisition_augmentation(images: tf.Tensor, seed: int | tf.Tensor, wrapper: 
     Raises:
         TypeError: If images or seed cannot be converted to TensorFlow tensors.
         ValueError: If the seed is not integer scalar/[2], or a statically known
-            image rank cannot represent NHWC images.
+            image rank cannot represent NHWC images, or the MNIST wrapper/policy
+            is missing or unsupported.
         tf.errors.InvalidArgumentError: If the images have an empty dimension,
             unsupported geometry, nonfinite values, or values outside [-1,1].
     """
@@ -725,7 +751,8 @@ def consolidation_views(
             Defaults to 4. Requesting extra views does not change earlier ones.
         image_size (int | None): Positive square output side length, excluding
             booleans. Defaults to 32. None preserves the statically known input
-            height and width, including nonsquare geometry.
+            height and width, including nonsquare RGB geometry. Native MNIST
+            callers must pass 28 or None to retain 28-by-28 digit images.
         mnist_augmentation (str): translate (default) or translate_rotate; this
             digit-only policy leaves RGB augmentation streams unchanged.
 

@@ -14,7 +14,10 @@ The decoder reconstructs the original vector. Training minimizes:
 reconstruction_loss + beta * KL(q(z | x, y) || N(0, I))
 ```
 
-Conditioning is optional:
+The decoder reconstructs values in the units supplied by the caller. With
+the default `last_activation="tanh"`, choose inputs in a compatible range.
+For unbounded features a linear output is available. The conditional model
+expects one-hot rows for training and integer class IDs for sampling.
 
 | Mode | Constructor | Call/training input | `sample` return |
 | --- | --- | --- | --- |
@@ -22,41 +25,48 @@ Conditioning is optional:
 | Conditional | `conditioned=True, class_num=C` | `(x, one_hot_y)` with labels `[B, C]` | `(x_gen, y_gen)` with `samples_per_label * len(labels)` rows |
 
 ```python
-from autoencoder.variational_autoencoder import VariationalAutoencoder
+import tensorflow as tf
+from autoencoder import VariationalAutoencoder
 
 
+x_train = tf.reshape(tf.linspace(-1., 1., 8 * 16), (8, 16))
+one_hot_y_train = tf.one_hot([0, 1, 0, 1, 0, 1, 0, 1], depth=2)
 vae = VariationalAutoencoder(
-    data_dim=2048, 
-    latent_dim=16, 
-    hiddens_dims=(256, 64), 
+    data_dim=16, 
+    latent_dim=4, 
+    hiddens_dims=(12, 8), 
     hiddens_kwargs={
         "actv": "relu", 
         "use_batch_norm": False, 
-        "kernel_init": "glorot_uniform" 
+        "kernel_init": "glorot_uniform"
     }, 
     last_activation="linear", 
     beta=0.25, 
     conditioned=True, 
-    class_num=10, 
+    class_num=2, 
     compile_args={"optimizer": "adam", "loss": "mean_squared_error"}, 
-    name="feature_vae" 
+    name="feature_vae"
 )
 
 history = vae.train(
     x_train, one_hot_y_train, 
     train_num=-1, 
-    epochs=20, 
-    batch_size=256, 
-    validation_data=(x_val, one_hot_y_val) 
+    epochs=1, 
+    batch_size=4, 
+    verbose=0
 )
 
 x_replay, y_replay = vae.sample(
-    labels=[0, 3], 
-    samples_per_label=500, 
-    onehot_y_output=True 
+    labels=[0, 1], 
+    samples_per_label=3, 
+    onehot_y_output=True
 )
-# x_replay: [1000, 2048]; y_replay: [1000, 10]
+# x_replay.shape == (6, 16) and y_replay.shape == (6, 2)
 ```
+
+`train()` returns a dictionary of per-epoch lists. Read the total loss as
+`history["loss"]`, with reconstruction and KL losses in `"recon_loss"` and
+`"kl_loss"`. The classifier example below also records `"clf_accuracy"`.
 
 ### Dictionary and keyword contracts
 
@@ -160,23 +170,30 @@ from `(x, y)`, but its classifier predicts directly from `x`; ground-truth
 labels therefore cannot leak into predictions through a label-conditioned
 reconstruction. Classification cross-entropy is averaged over each batch.
 
+The following example reuses the 16-feature inputs and two-class labels above.
+
 ```python
 from autoencoder import VAEClassifier
 
 
+classifier = tf.keras.Sequential([
+    tf.keras.Input(shape=tuple([16])), 
+    tf.keras.layers.Dense(2, activation="softmax")
+])
 model = VAEClassifier(
-    class_num=10, 
+    class_num=2, 
     classifier=classifier, 
     alpha=0.01, 
-    data_dim=2048, 
+    data_dim=16, 
     latent_dim=8, 
-    compile_args={"optimizer": "adam"} 
+    compile_args={"optimizer": "adam"}
 )
-history = model.train(x_train, one_hot_y_train, epochs=10, train_num=-1)
+history = model.train(x_train, one_hot_y_train, epochs=1, train_num=-1, verbose=0)
 ```
 
 Its `**kwargs` accepts the VAE architecture keys, `compile_args`, `compile`, and
-Keras model keys. Do not pass `conditioned` or `class_num`. Set `compile=False`
+Keras model keys. Pass the required `class_num` once as a constructor argument.
+The model sets `conditioned=True` internally. Set `compile=False`
 to construct without compiling, for example before supplying a custom compile
 configuration later.
 
@@ -191,7 +208,7 @@ otherwise `clf_accuracy`.
 `common.callbacks.decoder_accuracy.DecoderAccuracy(classifier,
 samples_per_label=500, seed=None)` is attached by `train(..., clf=...)` and
 `VAEClassifier.train`. It samples every observed class, classifies
-the generated features, and add `decoder_accuracy` to Keras logs.
+the generated features, and adds `decoder_accuracy` to Keras logs.
 
 The callback calls `sample(samples_per_label=...)`. Keras classifiers receive
 `training=False`; ordinary callables receive the generated vectors. Empty

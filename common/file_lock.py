@@ -12,7 +12,22 @@ from typing import Iterator
 
 @contextmanager
 def exclusive_file_lock(path: Path, blocking: bool, busy_message: str | None = None) -> Iterator[None]:
-    """Keep the lock file in place so competing processes always lock the same inode."""
+    """Hold an exclusive file lock for the lifetime of a with block.
+
+    Args:
+        path (Path): Shared lock file. Its parent directories are created as
+            needed and the file is retained on release for the next process.
+        blocking (bool): Wait for the current owner when true. False attempts
+            acquisition once.
+        busy_message (str | None): Optional error message for a busy lock.
+
+    Yields:
+        None: The process owns the lock until the block exits.
+
+    Raises:
+        RuntimeError: A competing owner prevents nonblocking acquisition.
+        OSError: Directory creation, file access or locking fails.
+    """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as lock_file:
@@ -64,7 +79,18 @@ def exclusive_file_lock(path: Path, blocking: bool, busy_message: str | None = N
 
 @contextmanager
 def dataset_load_lock(dataset_name: str) -> Iterator[None]:
-    """Serialize Keras CIFAR extraction and decoding for each user and dataset."""
+    """Serialize Keras CIFAR extraction and decoding for each user and dataset.
+
+    Args:
+        dataset_name (str): Exact loader name, ``cifar10`` or ``cifar100``.
+
+    Yields:
+        None: The caller holds the shared temporary-file lock for this dataset.
+
+    Raises:
+        ValueError: The dataset name is unsupported.
+        OSError: The temporary lock file cannot be opened or locked.
+    """
 
     # Only the CIFAR loaders share the archive-extraction path guarded here.
     if dataset_name not in ("cifar10", "cifar100"):

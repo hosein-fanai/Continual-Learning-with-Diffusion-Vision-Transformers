@@ -38,14 +38,24 @@ class _PhaseRate(tf.keras.callbacks.Callback):
     """Set the paper's one-based virtual learning-rate clock before each update."""
 
     def __init__(self, schedule: object, offset: int) -> None:
-        """Bind a session schedule and its completed representation prefix."""
+        """Bind a session schedule and its completed representation prefix.
+
+        schedule maps phase update numbers to learning rates. offset starts a
+        consolidation phase at the appropriate point in the shared representation
+        schedule.
+        """
 
         super().__init__()
         self.schedule = schedule
         self.offset = offset
 
     def on_train_batch_begin(self, batch: int, logs: dict | None = None) -> None:
-        """Exclude intervening acquisition updates from the representation clock."""
+        """Exclude intervening acquisition updates from the representation clock.
+
+        Keras passes batch and optional logs. The next rate uses the phase's completed
+        step count and schedule offset so resuming the shared curve starts at the
+        retained representation update.
+        """
 
         step = self.offset + self.model.step_number + 1
         optimizers = [self.model.optimizer, getattr(self.model, "mi_optimizer", None), 
@@ -77,7 +87,18 @@ class TMCLTrainer:
 
     def __init__(self, wrapper: object, task_classes: list[list[int]], 
                  settings: TMCLSettings | None = None, tensorboard_path: str | Path | None = None) -> None:
-        """Bind architecture, full schedule and source identity before learning."""
+        """Bind a built DiT classifier wrapper and the complete ordered task schedule.
+
+        task_classes fixes session order and class membership. Each nonnegative Python
+        integer class ID belongs to one task. A growing head admits new IDs at each
+        boundary. Fixed heads require IDs compatible with their existing output columns.
+        With settings=None, the trainer constructs TMCLSettings() and selects the raw
+        network. tensorboard_path=None disables phase event files. A supplied directory
+        receives native logs under task-NNNN/phase for each executed fit.
+
+        ValueError identifies an invalid schedule or an enabled denoiser head without a
+        trainable output and noise objective.
+        """
 
         self.settings = settings if settings is not None else TMCLSettings()
         self.tensorboard_path = tensorboard_path
@@ -145,14 +166,21 @@ class TMCLTrainer:
         }
 
     def _validate_joint_recipe(self) -> None:
-        """Reject a changed native objective before fitting or restoring any session state."""
+        """Reject a changed native objective before fitting or restoring any session state.
+
+        A change to the stored primary-loss configuration raises ValueError.
+        """
 
         # A disabled auxiliary objective does not constrain unused ordinary wrapper settings.
         if self._joint_identity is not None and self._joint_recipe() != self._joint_identity:
             raise ValueError("Native joint objective changed after TMCLTrainer construction.")
 
     def vocabulary_state(self) -> list[int] | None:
-        """Return native class IDs in classifier-column order for a growing head."""
+        """Return native class IDs in classifier-column order for a growing head.
+
+        Return None for a fixed head. ValueError identifies a changed head mode, an
+        unexpected network replacement or a broken class-to-column map.
+        """
 
         wrapper = self.adapter.wrapper
         network = self.adapter.current_network()
@@ -174,7 +202,12 @@ class TMCLTrainer:
         return sorted(mapping, key=mapping.get)
 
     def prepare_vocabulary(self, completed_tasks: int) -> None:
-        """Grow or rebind the native wrapper through the requested schedule prefix."""
+        """Grow or rebind the native wrapper through the requested schedule prefix.
+
+        completed_tasks counts groups to install, including the task about to train.
+        ValueError identifies a cursor or existing vocabulary that does not match a prefix
+        of the declared schedule.
+        """
 
         columns = self.vocabulary_state()
         # Fixed-vocabulary models already cover their whole stream.
@@ -207,7 +240,10 @@ class TMCLTrainer:
             self.adapter = adapter
 
     def _representation_variables(self, adapter: TMCLDiTAdapter) -> list[tf.Variable]:
-        """Register the native feature parameters, eligible noise head and shared VI head."""
+        """Register the native feature parameters, eligible noise head and shared VI head.
+
+        adapter identifies the live branch and the blocks eligible for semantic gradients.
+        """
 
         variables = adapter.backbone_variables
         # Denoising supervision can opt the prediction head into the representation optimizer.
@@ -242,7 +278,14 @@ class TMCLTrainer:
 
     def _fit(self, phase: TMCLPhase, steps: int, epoch_steps: int, 
              schedule_steps: int, schedule_offset: int, verbose: int | str) -> dict[str, object]:
-        """Fit exact updates using stable representation moments and a phase clock."""
+        """Fit exact updates using stable representation moments and a phase clock.
+
+        steps is the planned update count, epoch_steps defines one semantic epoch, and
+        schedule_steps and schedule_offset place the phase on its cosine trajectory.
+        verbose selects Keras progress. ValueError indicates that warmup consumes the
+        trajectory. RuntimeError identifies a mismatch between executed and expected
+        updates.
+        """
 
         # Skipped phases neither allocate an optimizer nor consume random draws.
         if steps == 0:
@@ -297,7 +340,11 @@ class TMCLTrainer:
         # A competitive search can observe complete epochs inside this single phase fit.
         if self.phase_accuracy_callback is not None and guard is None:
             def report_epoch(batch: int, logs: dict | None = None) -> None:
-                """Evaluate the native classifier only after a complete semantic epoch."""
+                """Evaluate the native classifier only after a complete semantic epoch.
+
+                Use the zero-based batch index to publish completed semantic epochs. Keras
+                supplies optional logs.
+                """
 
                 completed = batch + 1
                 # Acquisition trains gates while the deployed network stays frozen.
@@ -348,24 +395,33 @@ class TMCLTrainer:
                     verbose: int | str = 0) -> dict[str, object]:
         """Learn the next session using current images and its labelled subset.
 
-        No labels are passed to pretraining or consolidation. The labelled
-        subset can be much smaller; all phase epoch lengths still use the
-        full ``current_images`` count. Only complete sessions are recoverable.
-        A failed partial session requires restoration of the previous boundary.
-        When enabled, later consolidation sessions require nonempty supplied
-        ``generated_images`` in the same model coordinates and geometry. Their
-        rows join the current pool with uniform sampling and unchanged update
-        budgets; neither acquisition nor initial pretraining receives them.
-        First sessions and skipped consolidation phases accept no replay input.
-        Optional joint supervision supplies the full current cohort as a prefix
-        of ``joint_images`` and aligned global ``joint_labels``, with optional
-        replay rows after that prefix. Its differentiable primary denoising and
-        classification losses share consolidation's selected-variable update;
-        prediction heads remain outside TMCL optimization. The native wrapper's
-        optimizer-free ``compute_joint_primary_losses`` recipe is sealed into
-        checkpoint identity and must remain unchanged after construction.
-        Set ``verbose=True`` for phase and modulation announcements plus the
-        native Keras progress display for every fit.
+        Supply finite current_images [N,H,W,C] and labelled_images [L,H,W,C] in the
+        wrapper's model coordinates. Both convert to float32. N must be at least two.
+        labelled_labels is an aligned integer vector [L]. When acquisition runs, it needs
+        at least two new classes with at least two labelled rows each. Phase budgets
+        use N even when the labelled subset or replay population differs.
+
+        Leave generated_images=None for task one, disabled replay or a skipped
+        consolidation. When generated replay is enabled, every later active consolidation
+        requires a nonempty [R,H,W,C] pool in the same model coordinates. VI and MI
+        sample the combined current and generated rows uniformly. Generated rows enter
+        neither acquisition nor pretraining.
+
+        Leave joint_images and joint_labels at None when the primary joint loss is off.
+        An active supervised consolidation requires both. The first N images must equal
+        current_images in order, and any extra rows are supervised replay. joint_labels
+        gives one seen-class integer ID per row. The classifier output stays frozen.
+        An enabled consolidation_train_denoiser_head lets the native denoiser output
+        learn. The wrapper's compute_joint_primary_losses recipe is part of checkpoint
+        identity.
+
+        The default verbose=0 suppresses phase progress. Enabling verbose reports
+        updates, modulations and Keras progress. The returned dictionary records the
+        one-based session, cohort sizes, input digests, phase updates and frozen-state
+        checks. ValueError identifies misaligned data, incompatible replay/supervision
+        or an unusable schedule. RuntimeError identifies a finished/interrupted run,
+        missing SI target or broken invariant. Recover an interrupted session from its
+        preceding completed boundary.
         """
 
         session = len(self.records)
@@ -454,7 +510,10 @@ class TMCLTrainer:
             joint_callback = joint_loss_for_network(self.adapter.wrapper, "ema")
 
         def announce_stage(stage: str, title: str) -> None:
-            """Identify the active or skipped phase before constructing its model."""
+            """Identify the active or skipped phase before constructing its model.
+
+            stage selects the budget entry. title is its progress heading.
+            """
 
             # Skipped stages remain visible without triggering model construction or a fit.
             if verbose:
@@ -646,7 +705,14 @@ class TMCLTrainer:
                 **{f"head_{key}": value for key, value in (self.heads or {}).items()}, **previous}
 
     def save(self, checkpoint_root: str | Path, verbose: int | str = 0) -> Path:
-        """Atomically save a completed session using common task recovery."""
+        """Return the committed task-directory Path beneath ``checkpoint_root``.
+
+        The boundary includes the native network, modulation bank, available
+        semantic heads and optimizer state, session records and RNG state.
+        Raises RuntimeError before the first completed session or during a fit.
+
+        The default verbose=0 saves quietly. Enable verbose to print the committed path.
+        """
 
         # Partial fits are not advertised as restartable session boundaries.
         if self._in_progress or not self.records:
@@ -668,7 +734,17 @@ class TMCLTrainer:
         return checkpoint
 
     def restore(self, checkpoint_path: str | Path, verbose: int | str = 0) -> None:
-        """Restore a completed session with strict source/configuration matching."""
+        """Load a completed task boundary into this fresh trainer in place.
+
+        Use the original task groups, settings, wrapper configuration and source
+        identity. A mismatch fails recovery. A trainer with any history or an
+        interrupted session raises RuntimeError. The next run_session consumes
+        the next group in the schedule.
+
+        checkpoint_path identifies the committed boundary. The default verbose=0
+        restores quietly. Enable verbose to print the restored task and path. ValueError
+        identifies incompatible checkpoint identity or vocabulary.
+        """
 
         # Restore into an unused trainer to avoid merging incompatible partial histories.
         if self.records or self._in_progress:

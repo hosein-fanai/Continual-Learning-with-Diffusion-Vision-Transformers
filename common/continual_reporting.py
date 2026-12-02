@@ -39,7 +39,13 @@ class TaskAccuracyPruned(RuntimeError):
     """A completed continual task fell below its required mean validation accuracy."""
 
     def __init__(self, task_accuracies: list[float], accuracy: float, threshold: float) -> None:
-        """Keep the individual validation scores and the exact pruning decision."""
+        """Store the held-out accuracy fraction for each learned task.
+
+        Args:
+            task_accuracies (list[float]): Scores in task order.
+            accuracy (float): Unrounded arithmetic mean of those scores.
+            threshold (float): Minimum mean required to continue.
+        """
 
         self.task_accuracies = task_accuracies
         self.task_count = len(task_accuracies)
@@ -50,7 +56,23 @@ class TaskAccuracyPruned(RuntimeError):
 
 def check_task_average_accuracy(task_accuracies: Sequence[float], threshold: float, 
                                 on_task_accuracy: Callable[[int, float], None] | None = None) -> None:
-    """Report the validated task count and unrounded mean before applying the inclusive minimum."""
+    """Report the unrounded task-balanced mean and stop below the threshold.
+
+    Args:
+        task_accuracies (Sequence[float]): One held-out accuracy fraction per
+            learned task. The nonempty one-dimensional input is converted to float64.
+        threshold (float): Minimum allowed mean. Equality passes.
+        on_task_accuracy (Callable | None): Optional callback invoked with the
+            number of learned tasks and the mean, including on the pruning boundary.
+
+    Returns:
+        None: The mean met the threshold.
+
+    Raises:
+        ValueError: A task score is missing, nonfinite, outside [0, 1], or
+            the input has an incompatible shape.
+        TaskAccuracyPruned: The mean is below the threshold.
+    """
 
     scores = np.asarray(task_accuracies, dtype="float64")
     # Every learned task needs a measured validation fraction before a pruning decision.

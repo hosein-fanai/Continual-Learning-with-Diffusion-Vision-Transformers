@@ -189,7 +189,16 @@ def copy_network_weights_by_layer(
 
 
 def validate_barlow_backbone(wrapper: object) -> None:
-    """Require the native RGB DiT classifier endpoint and reversible pixel scaling."""
+    """Check that the wrapper can construct four clean RGB views for feature Barlow.
+
+    The classifier must expose the native DiT feature extractor, accept a
+    classifier-free null condition, and use standardize or min-max pixel
+    conversion.
+
+    Raises:
+        ValueError: The raw network, channel count, CFG setting or pixel
+            conversion is incompatible with the feature loss.
+    """
 
     from diffusion.models.transformer.di_t_classifier import DiTClassifier
 

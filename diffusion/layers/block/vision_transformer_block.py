@@ -330,7 +330,12 @@ class VisionTransformerBlock(BaseLayer):
         cond: tf.Tensor, 
         training: bool | tf.Tensor | None
     ) -> tf.Tensor:
-        """Apply the optional spatial residual between attention and the FFN."""
+        """Mix attention tokens before the feed-forward branch.
+
+        With a local mixer, pass the token sequence ``x``, its per-example
+        condition ``cond`` and Keras ``training`` flag to that layer. With no
+        mixer, return ``x`` directly.
+        """
 
         return x if self.local_mixer is None else self.local_mixer(
             (x, cond), 

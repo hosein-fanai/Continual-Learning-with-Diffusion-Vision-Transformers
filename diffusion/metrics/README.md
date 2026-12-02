@@ -95,12 +95,18 @@ its effect on accuracy must be measured on the target task.
 
 ## Batched versus chunked
 
-`compute_type="batched"` materializes `[B * retained_count, H, W, C]` and calls the
-network once. It is simple and fast when memory permits. `"chunked"` materializes
+`compute_type="batched"` materializes all noisy replicas as
+`[B * retained_count, H, W, C]`. The default `"chunked"` mode materializes
 at most `[B * min(t_chunk_size, retained_count), H, W, C]`, accumulates score
-sums in the metric's configured dtype, and is the default. `t_chunk_size` must
+sums in the metric's configured dtype, and releases each chunk. `t_chunk_size` must
 be positive; a value at least `retained_count` gives one chunk. With dropping
 disabled, `retained_count` is `max_t`.
+
+In either mode, `prediction_batch_size` limits the rows passed to an
+individual classifier call, including the extra conditions requested by
+`separate_probas`. Its default, `None`, uses the original image batch size
+before timestep or condition expansion. Use `t_chunk_size` to bound the
+noisy-image allocation and `prediction_batch_size` to bound classifier activations.
 
 ## Dataset convenience loop
 

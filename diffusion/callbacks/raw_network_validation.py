@@ -91,7 +91,9 @@ class RawNetworkValidation(callbacks.Callback):
         Returns:
             result (None): Adds scalar raw metrics from evaluation with
                 ``verbose=0`` and ``return_dict=True``. Split V2 wrappers
-                evaluate both generator and discriminator phases.
+                evaluate both generator and discriminator phases. Use the
+                ordinary fit validation path during a V2 joint fit, whose
+                active test selector cannot serve this split-phase request.
 
         Raises:
             ValueError: The bound wrapper rejects its validation data or selected

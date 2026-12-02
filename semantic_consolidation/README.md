@@ -7,6 +7,7 @@ The paper uses ConViT and a different continual-learning benchmark. The CIFAR-10
 - [Quick start](#quick-start) and [continual DiT CLF schedules](#continual-dit-clf-schedules)
 - [Model construction and input arrays](#entry-point-and-inputs)
 - [Phases and trainable state](#phases-and-trainable-state), [objectives](#objective-definitions-and-provenance), and [paper/code choices](#papercode-choices-in-the-native-implementation)
+- [Semantic validation and early stopping](#semantic-validation-and-early-stopping)
 - [Readout and checkpoint recovery](#readout-recovery-and-supported-scope)
 - [Replay, block selection, and joint-loss settings](#optional-consolidation-and-joint-training-extensions)
 - [Verification](#verification)
@@ -31,8 +32,12 @@ Consolidation), with its task and planned epoch and update counts. Generated rep
 reports its batches and reverse-diffusion steps. Standalone runs also report
 frozen readout progress. Use `false` for quiet execution.
 Enable `training.tensorboard` independently to monitor the phase losses. Each
-phase uses one Keras fit epoch spanning the planned TMCL updates, so its native
-epoch summary aggregates the whole phase.
+phase uses one Keras fit epoch spanning its updates. Its native epoch summary
+aggregates the updates that actually ran. A *semantic epoch* is a separate
+unit used for scheduling and validation, with `ceil(current_examples /
+batch_size)` updates. Use `help(TMCLSettings)` for the default and effect of
+each constructor argument, including loss weights, learning-rate floors,
+block selections, and early stopping.
 
 ## Continual DiT CLF schedules
 
@@ -40,10 +45,17 @@ Use `standalone` for representation training and frozen readouts. For continual 
 its semantic phases. Choose `hybrid_v2` to combine joint training and TMCL
 view invariance on task one and start each later task with acquisition.
 
-| Task | `hybrid_v2` phase order |
-| --- | --- |
-| First | Joint training with view invariance, then acquisition, then consolidation |
-| Later | Acquisition, then consolidation |
+| Method | First task | Later tasks | Evaluation |
+| --- | --- | --- | --- |
+| `standalone` | VI pretraining, acquisition, consolidation | Acquisition, consolidation | Separate frozen linear or kNN readout at each completed boundary |
+| `hybrid` (default when enabled) | Ordinary joint fit, VI pretraining, acquisition, consolidation | Ordinary joint fit, acquisition, consolidation | Native classifier |
+| `hybrid_v2` | Ordinary joint fit with weighted VI, acquisition, consolidation | Acquisition, consolidation | Native classifier |
+
+Semantic consolidation is disabled until `semantic_consolidation.enabled: true`.
+A zero epoch budget skips its separate phase. Setting `mi_weight: 0` also
+skips acquisition. With growing heads, a later `hybrid_v2` task adds class
+columns before acquisition. Only consolidation can supply its native supervised
+classifier loss, through `consolidation_joint_loss_weight`.
 
 Set the following section in a continual DiT CLF configuration.
 
@@ -229,6 +241,13 @@ geometry checks cannot establish that a supplied image came from the current
 task. Keep historical images out of this current-task input; explicitly enabled
 generated replay is passed separately as `generated_images`.
 
+The YAML runner chooses `max(2, ceil(labelled_fraction * current_class_rows))`
+distinct rows per current class when acquisition runs. The default fraction
+is 0.01. `dataset_seed` can fix the subset independently of the training seed.
+Only the acquisition sampler uses this sparse subset. Enabling the native
+joint loss during consolidation gives that loss the labels of the full
+current cohort and any labelled replay supplied to it.
+
 Arrays passed directly to `run_session` are in the wrapper's model coordinates.
 Use `wrapper.preprocess` once on raw pixels; do not preprocess an already
 normalized array again. No official-test images belong in these training
@@ -291,6 +310,48 @@ retaining the VI pretraining and consolidation budgets. MI has additional
 acquisition and target-forward cost; equal VI epochs do not imply equal total
 compute. Do not reuse an already trained wrapper as the baseline's initial
 state.
+
+## Semantic validation and early stopping
+
+The hybrid learner can monitor the native classifier during **separate
+pretraining and consolidation**. Enable this by setting
+`settings.early_stopping_patience` to a positive number of checks. Its default
+is 0. `early_stopping_interval` defaults to one semantic epoch and
+`early_stopping_min_delta` to 0.001 accuracy fraction (0.1 percentage point).
+The monitor evaluates the incoming model at epoch zero, every scheduled
+trained epoch and the final budgeted epoch. It snapshots every strict trained
+accuracy improvement, including gains smaller than `min_delta`. Patience
+resets on a cumulative gain of at least `min_delta` from the last reset,
+provided accuracy also rises. At phase exit it restores the highest-scoring
+**trained** epoch. The entry score is a reference. A phase whose best trained
+epoch is worse than entry therefore still passes a degraded model onward.
+
+The validation score is the unweighted mean of the per-task accuracies on
+the seen validation groups. A task accuracy is the fraction of correct
+predictions on that group's images, competing across the native output columns.
+For a growing head those columns cover the seen classes. The later-task
+`hybrid_v2` acquisition retention readout restricts both rows and columns
+to the previously learned classes.
+Each image receives one clean or noisy prediction according to the native
+classifier settings. The monitor records the branch, per-task and per-class
+fractions, and denoising loss on a fixed sample of up to 32 validation images
+per class at reproducible corruptions. The hybrid integration also measures a
+balanced subset of real training images. The denoising loss is diagnostic.
+Only validation accuracy selects the restored state.
+
+The session record's `early_stopping.checks` distinguishes `entry`, `epoch`
+and `restored`. The restored event reports `applied_updates` and
+`retained_updates`, useful when the best epoch precedes the final observed
+one. Acquisition updates modulation vectors while the native classifier is
+frozen, so it has no epoch-by-epoch best-state selection. The separate
+first-task joint fit of `hybrid` and combined fit of `hybrid_v2` use the
+ordinary learner's callbacks.
+
+For direct `TMCLTrainer` use with positive patience, attach a zero-argument
+`trainer.phase_validation` callable returning a dictionary with a finite
+`accuracy` before an active representation phase. The standalone YAML runner
+supplies frozen *post-session* readouts only. Its supported setting for active
+representation phases is `early_stopping_patience: 0`.
 
 ## Objective definitions and provenance
 
@@ -536,6 +597,9 @@ Completed boundaries retain the native network, gates, representation heads,
 persistent representation optimizers, optional frozen SI state and RNG state. Session records identify
 input-array digests, phase budgets, actual update counts and gradient-variable
 names; the outer runner must still bind those arrays to its dataset manifest.
+The source identity includes exact production Python file bytes. A docstring
+edit in those files also changes the identity. Use the original source revision
+and any local source changes from that run when resuming an existing boundary.
 
 Supported execution is single-device eager TensorFlow 2.20.0 / Keras 3.11.2,
 float32, current native CIFAR RGB or MNIST grayscale images and the DiT adapter. Scoped modulation

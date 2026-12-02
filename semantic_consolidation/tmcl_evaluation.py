@@ -24,14 +24,22 @@ from semantic_consolidation.tmcl_optimizers import TMCLSGD
 
 
 def _state(adapter: object) -> list[tuple[object, np.ndarray]]:
-    """Snapshot every native and modulation variable before frozen evaluation."""
+    """Snapshot every native and modulation variable before frozen evaluation.
+
+    adapter supplies the network and bank whose current variable objects and copied arrays
+    form the reference.
+    """
 
     variables = list(adapter.network.variables) + adapter.bank.variables_for()
     return [(variable, variable.numpy().copy()) for variable in variables]
 
 
 def _require_frozen(before: list[tuple[object, np.ndarray]], adapter: object) -> None:
-    """Reject variable growth or mutations including nontrainable normalization state."""
+    """Reject variable growth or mutations including nontrainable normalization state.
+
+    Compare before to the live state of adapter. A changed value, variable count or object
+    identity raises RuntimeError.
+    """
 
     current = list(adapter.network.variables) + adapter.bank.variables_for()
     # A readout cannot change either the model state or the retained modulation bank.
@@ -41,7 +49,11 @@ def _require_frozen(before: list[tuple[object, np.ndarray]], adapter: object) ->
 
 
 def _image_progress(rows: int, verbose: int | str) -> tf.keras.utils.Progbar | None:
-    """Use Keras's normal refresh interval and verbosity modes for manual image batches."""
+    """Use Keras's normal refresh interval and verbosity modes for manual image batches.
+
+    rows is the full cohort size and verbose selects the Keras display mode. Quiet
+    operation returns None.
+    """
 
     # Quiet readouts can bypass the progress object and its updates altogether.
     if not verbose:
@@ -51,7 +63,27 @@ def _image_progress(rows: int, verbose: int | str) -> tf.keras.utils.Progbar | N
 
 def extract_frozen_features(adapter: object, images: np.ndarray, last_layers: int = 4, 
                             batch_size: int = 256, flip: bool = False, verbose: int | str = 0) -> np.ndarray:
-    """Extract clean or deterministically flipped cached features without changing state."""
+    """Return a float32 [N,F] cache for N finite, model-coordinate NHWC images.
+
+    Args:
+        adapter: Supplies readout_spec, frozen block features and model state.
+        images (np.ndarray): Nonempty NHWC batch in the wrapper's model
+            coordinates. Inputs are cast to float32 before extraction.
+        last_layers (int): Count of trailing blocks to pool and concatenate.
+            Defaults to 4, subject to the adapter's available feature path.
+        batch_size (int): Positive extraction chunk size. Defaults to 256.
+        flip (bool): Horizontally reverse each input before extraction.
+            Defaults to False.
+        verbose (int | str): Keras-style progress setting. Default 0 is silent.
+
+    Returns:
+        np.ndarray: Float32 matrix [N, F], in input order. The adapter's
+            readout_spec(last_layers) supplies F.
+
+    Raises:
+        ValueError: Images or returned features are empty, malformed or nonfinite.
+        RuntimeError: Extraction changed the native network or modulation bank.
+    """
 
     images = np.asarray(images, dtype="float32")
     spec = adapter.readout_spec(last_layers)
@@ -85,7 +117,12 @@ def extract_frozen_features(adapter: object, images: np.ndarray, last_layers: in
 
 
 def _labels(values: np.ndarray, classes: list[int], count: int) -> np.ndarray:
-    """Map exact external IDs to the shared declared benchmark vocabulary."""
+    """Map exact external IDs to the shared declared benchmark vocabulary.
+
+    Map count integer values through the ordered classes into an int32 column vector of
+    shape [count]. ValueError identifies an invalid vocabulary, misalignment or undeclared
+    ID.
+    """
 
     values = np.asarray(values)
     # Distinct integer vocabulary and aligned integer labels prevent task-aware relabelling.
@@ -99,7 +136,27 @@ def _labels(values: np.ndarray, classes: list[int], count: int) -> np.ndarray:
 
 def classification_metrics(predictions: np.ndarray, labels: np.ndarray, classes: list[int], 
                            task_classes: list[list[int]] | None = None) -> dict[str, object]:
-    """Score global predictions; task membership selects rows, never classifier columns."""
+    """Summarize two aligned integer vectors of dataset class IDs.
+
+    The returned overall accuracy weights each example equally. Per-class and
+    optional per-task records include count, correct and accuracy, with None
+    for an empty group. Task groups must partition the declared vocabulary.
+
+    Args:
+        predictions (np.ndarray): Predicted external class IDs, integer vector [N].
+        labels (np.ndarray): Ground-truth external class IDs in the same row order.
+        classes (list[int]): Ordered, distinct class vocabulary for both vectors.
+        task_classes (list[list[int]] | None): Optional disjoint, complete
+            partition. None leaves the per-task list empty.
+
+    Returns:
+        dict: Count, correct and accuracy at the overall, class and optional
+            task levels. Accuracies are fractions in [0, 1].
+
+    Raises:
+        ValueError: The cohort is empty, the IDs are invalid or misaligned,
+            or the task groups do not partition the vocabulary.
+    """
 
     truth = _labels(labels, classes, len(labels))
     predicted = _labels(predictions, classes, len(labels))
@@ -148,6 +205,10 @@ def paper_transfer_metrics(accuracy_matrix: np.ndarray,
     tasks. FT analogously uses each task's earlier sessions. No conventional
     final-minus-diagonal backward-transfer metric is substituted.
     Source: https://arxiv.org/html/2505.14125v3#A2.SS1
+
+    accuracy_matrix is [T,T]. independent_baselines is a length-T vector in matching task
+    order. ValueError identifies incomplete shapes, fewer than two tasks or values outside
+    the finite accuracy-fraction scale.
     """
 
     matrix = np.asarray(accuracy_matrix, dtype="float64")
@@ -180,7 +241,10 @@ class _EpochCosine(tf.keras.callbacks.Callback):
     """Apply reference CosineAnnealingLR's epoch clock with no minibatch decay."""
 
     def __init__(self, initial_rate: float, epochs: int) -> None:
-        """Bind the fresh probe's scaled initial rate and total epoch horizon."""
+        """Bind the fresh probe's scaled initial rate and total epoch horizon.
+
+        initial_rate is the peak probe rate and epochs gives the cosine horizon.
+        """
 
         super().__init__()
         self.initial_rate = initial_rate
@@ -188,7 +252,10 @@ class _EpochCosine(tf.keras.callbacks.Callback):
         self.rates: list[float] = []
 
     def on_epoch_begin(self, epoch: int, logs: dict | None = None) -> None:
-        """Set one rate shared by every complete batch in this epoch."""
+        """Set one rate shared by every complete batch in this epoch.
+
+        The zero-based epoch sets the cosine position. Optional Keras logs are unused.
+        """
 
         rate = self.initial_rate * .5 * (1. + np.cos(np.pi * epoch / self.epochs))
         self.model.optimizer.learning_rate.assign(rate)
@@ -209,6 +276,37 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
     Native MNIST (28x28 grayscale) uses only clean features, without reflections.
     ``base_learning_rate`` is scaled by batch_size/256, as in the reference.
     The last incomplete training batch is dropped; evaluation retains all rows.
+
+    Args:
+        adapter: Frozen native backbone and modulation bank for feature extraction.
+        train_images, eval_images (np.ndarray): Finite NHWC arrays in model coordinates.
+        train_labels, eval_labels (np.ndarray): Aligned one-dimensional integer
+            IDs. The training labels must cover all classes.
+        classes (list[int]): Ordered external vocabulary for the probe columns.
+        task_classes (list[list[int]] | None): Optional complete partition for
+            task-wise evaluation. None returns overall and class results only.
+        epochs (int): Positive number of full probe epochs. Defaults to 100.
+        batch_size (int): Probe training batch. Default 1024 requires at least
+            1024 training examples. Each epoch uses floor(N / batch_size) updates.
+        last_layers (int): Number of trailing blocks whose pooled features are
+            concatenated. Default 4.
+        feature_batch_size (int): Extraction and evaluation-prediction chunk size.
+            Default 256.
+        base_learning_rate (float): SGD's reference rate at batch size 256.
+            Default 0.1. The scaled peak follows an epoch cosine schedule with momentum 0.9.
+        verbose (int | str): Progress setting, silent by default (0).
+        seed (int): Seed for head initialization, shuffling and applicable flips.
+            Default 101.
+
+    Returns:
+        dict: Classification metrics, feature specification, optimizer update
+            count, rates, training history and serialized linear head weights.
+
+    Raises:
+        ValueError: The training set misses a class or full batch, the epoch
+            budget is invalid, or the feature/label contract is violated.
+        RuntimeError: The backbone changes or the number of updates differs
+            from the full-budget count.
     """
 
     train_labels = _labels(train_labels, classes, len(train_images))
@@ -237,7 +335,10 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
     evaluation = extract_frozen_features(adapter, eval_images, last_layers, feature_batch_size, verbose=verbose)
 
     def choose_flip(indices: tf.Tensor) -> tf.Tensor:
-        """Select clean digit features or one independently flipped RGB feature per row."""
+        """Select clean digit features or one independently flipped RGB feature per row.
+
+        indices addresses rows of the fixed training feature cache.
+        """
 
         # Native MNIST has one feature variant and consumes no flip randomness.
         if mnist:
@@ -300,7 +401,33 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
 def weighted_knn_predict(bank: np.ndarray, bank_labels: np.ndarray, queries: np.ndarray, 
                          classes: list[int], neighbors: int = 20, 
                          temperature: float = .07, batch_size: int = 256, verbose: int | str = 0) -> np.ndarray:
-    """Use cosine top-k and temperature-weighted votes over every labelled bank row."""
+    """Predict an int64 class-ID vector for finite [Q,F] query features.
+
+    Supply a finite [N,F] bank and N integer labels covering the declared
+    classes. Features are converted to float32 and L2-normalized. Each query
+    votes using its top neighbors weighted by exp(cosine / temperature).
+    A neighborhood exceeding the bank size raises ValueError.
+
+    Args:
+        bank (np.ndarray): Finite [N, F] matrix of training features.
+        bank_labels (np.ndarray): Integer vector [N] containing every declared class.
+        queries (np.ndarray): Finite nonempty [Q, F] matrix with the same width.
+        classes (list[int]): Distinct external IDs in output-column order.
+        neighbors (int): Number of votes per query, from 1 to N. Default 20.
+        temperature (float): Positive cosine-vote temperature, default 0.07.
+            Smaller values emphasize the closest neighbor.
+        batch_size (int): Number of query rows per similarity matrix. Default 256.
+            Each query still uses the entire bank.
+        verbose (int | str): Progress setting, silent by default (0).
+
+    Returns:
+        np.ndarray: Int64 [Q] vector of external class IDs. An exact tie in
+            aggregate votes uses the first tied class in classes.
+
+    Raises:
+        ValueError: The neighborhood, feature matrices, labels or vocabulary
+            violate the bank/query contract.
+    """
 
     bank = np.asarray(bank, dtype="float32")
     queries = np.asarray(queries, dtype="float32")
@@ -339,7 +466,27 @@ def knn_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.nda
                  eval_images: np.ndarray, eval_labels: np.ndarray, classes: list[int], 
                  task_classes: list[list[int]] | None = None, neighbors: int = 20, 
                  temperature: float = .07, feature_batch_size: int = 256, verbose: int | str = 0) -> dict[str, object]:
-    """Evaluate clean last-layer features with a full-label bank and no learned probe."""
+    """Evaluate clean last-layer features with a full-label bank and no learned probe.
+
+    Args:
+        adapter: Frozen native model supplying its final block's pooled features.
+        train_images, eval_images (np.ndarray): Training-bank and query images,
+            respectively, as finite NHWC arrays in model coordinates.
+        train_labels, eval_labels (np.ndarray): Aligned one-dimensional integer
+            vectors of external class IDs. The bank must contain all classes.
+        classes (list[int]): Ordered class vocabulary for voting and reporting.
+        task_classes (list[list[int]] | None): Optional complete partition for
+            per-task accuracy. Defaults to None.
+        neighbors (int): Number of bank rows per vote, default 20. The bank
+            must contain at least this many rows.
+        temperature (float): Positive vote temperature, default 0.07.
+        feature_batch_size (int): Extraction and query chunk size, default 256.
+        verbose (int | str): Progress setting. Default 0 is silent.
+
+    Returns:
+        dict: Classification metrics, feature specification, bank size,
+            vote settings and counts of zero-norm bank and query vectors.
+    """
 
     # Announce the bank and query cohorts before the two clean feature passes.
     if verbose:

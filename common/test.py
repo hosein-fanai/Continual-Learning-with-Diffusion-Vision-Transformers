@@ -1,31 +1,23 @@
 
 """Run repository test directories, class coverage checks and source contracts.
 
-The static API parses Git-tracked and non-ignored Python sources, checks
-module/class/function documentation, function annotations, and ordered placement
-of verbose, seed, dtype, name, training controls and variadic arguments. Token and AST checks reject
-bare keyword separators, trailing commas, incorrect newline comma spacing, and
-missing two-line separation after import groups, and missing one-line separation
-after function/method docstrings when body code follows.
-It rejects production assert statements that disappear under Python -O. It counts
-statement-level branches and requires an adjacent case comment. Notebook
-cells are outside this check. No TensorFlow imports are needed for static use.
+Run ``python common/test.py`` from the checkout root with assertions enabled.
+The CLI runs source contracts, the class registry and every discovered tests
+directory in sequential, separate processes. Registered suites owned by a
+tests directory execute in that directory's phase. The final summary gives
+each phase's exit status, including phases run after an earlier failure.
 
-run_project_self_tests additionally imports every module in
-PROJECT_SELF_TEST_CLASSES, verifies exact locally defined class coverage, and
-runs its registered tests. Diffusion suites live separately in diffusion.tests;
-other registered suites retain their existing locations. The class registry maps module-name strings to tuples of
-class-name strings; importing this file defines it without running tests.
-Run ``python common/test.py`` or ``python -m common.test`` from the checkout root.
-Direct execution audits sources and registered classes, runs embedded suites,
-then runs every maintained tests directory in its own process. Git's inventory
-includes tracked and nonignored Python files. Explicit module loading supports
-namespace packages; imported TestCase fixtures are not collected a second time.
-Registered suites discovered in tests directories run there exactly once.
-Use --list to inspect discovery without importing TensorFlow, --tests-only to
-omit source/registry phases, and --directory to select a focused directory.
-The public functions return coverage/result dictionaries or raise aggregated
-assertion failures; verbose=True prints progress during runtime self-tests.
+Use ``--list`` to print the discovered directories and module counts without
+importing TensorFlow. For just one directory, pass both ``--tests-only`` and
+``--directory diffusion/tests``. The directory selector by itself keeps the
+source and registry phases. ``--exclude`` applies only to static assessment.
+
+``assert_static_contracts`` parses tracked and nonignored Python files
+without importing them. It checks docstrings, annotations, argument order,
+commas and spacing, branch comments and production assertions. Notebook cells
+are outside this audit. ``run_project_self_tests`` runs the static and registry
+checks in the calling process and returns class results. ``run_all_tests``
+drives the isolated phases used by the CLI and returns their integer exit codes.
 """
 
 import ast
@@ -1066,7 +1058,12 @@ class TestImportFailure(unittest.TestCase):
     """Represent an import or collection exception as an executable unittest error."""
 
     def __init__(self, module_name: str, error: BaseException) -> None:
-        """Retain the failed module identity and original exception traceback."""
+        """Retain the failed module for reporting and the exception to re-raise.
+
+        Args:
+            module_name (str): Qualified import name used to identify the failed test.
+            error (BaseException): Original exception raised while loading the suite.
+        """
 
         super().__init__()
         self.module_name = module_name
@@ -1078,7 +1075,10 @@ class TestImportFailure(unittest.TestCase):
         return self.module_name + ".import"
 
     def runTest(self) -> None:
-        """Report the saved error without preventing another module from loading."""
+        """Re-raise the stored import or collection exception with its traceback.
+
+        The unittest runner records it against this module and continues the suite.
+        """
 
         raise self.error
 

@@ -25,8 +25,8 @@ directly when you specifically need its tensor/intermediate-feature API.
 - `DiffusionClassifier`: joint denoising/classification wrapper for
   `DiTClassifier`, `DiTEncoderDecoderClassifier`, and `UNetClassifier`; owns
   classifier teachers, ordinary Keras classifier fitting, and teacher-head growth.
-- `DiffusionClassifierV2`: alternating generator/discriminator variant with two
-  optimizer states and explicit variable ownership.
+- `DiffusionClassifierV2`: classifier wrapper with separate generator and
+  discriminator optimizers. It supports sequential phase fits and a joint fit.
 
 The package aliases `NetworkName` (`"raw" | "ema"`), `TrainType`
 (`"cond" | "uncond"`), and `ClusteringType` (`"uniform" | "log_snr"`).
@@ -124,8 +124,10 @@ With `"standardize"` or `"min-max"` preprocessing, `sample` returns clipped raw
 float images `[B,H,W,C]` in `[0,255]`. Passthrough modes return values unchanged
 without clipping; the caller retains responsibility for their units.
 Use `model.preprocess(images, "min-max")` to plot raw pixels in `[0,1]`. Set
-`return_x_ts=True` and/or `return_x0s=True` to receive a list containing final
-images plus step-wise NumPy trajectories in the same raw pixel units. `eta=0` is deterministic DDIM;
+`return_x_ts=True` and/or `return_x0s=True` to receive the final image tensor
+followed by the requested histories in that order. Each history is a list of
+NumPy batches, one per reverse step, so collecting it requires eager execution.
+With a fixed initial `x_t`, `eta=0` gives deterministic DDIM updates;
 `0 < eta < 1` is stochastic DDIM; `eta=1` is DDPM-equivalent only when using
 the full consecutive schedule.
 
@@ -147,16 +149,18 @@ Only labels are repeated. The positional argument order begins
 `network_name, labels, add_null_label, samples_per_label`, followed by `x_t`
 in `sample` or `z` in `sample_vae`.
 
-With `swap_noise_image=True`, `sample(...)` forwards both `add_null_label` and
-`samples_per_label` to `sample_vae(...)`, and passes `x_t` as the latent `z`.
+With `swap_noise_image=True`, `sample(...)` decodes `x_t` as the latent `z`.
+It forwards the condition IDs, repetition count, null-label flag and seed to
+`sample_vae`. Reverse-step controls do not apply. Requesting either trajectory
+raises `ValueError`.
 
 Repeat counts must be positive integers; boolean, fractional, zero and negative
 counts are rejected. The existing label helper uses `tf.repeat`, preserving
 empty requests and supporting symbolic label tensors. Supplied image/latent
 batches must still match the repeated labels.
 
-`network_name="ema"` is the default for sampling. Use `"raw"` whenever
-`use_ema=False`. With EMA enabled, a deferred raw network and its clone are
+`network_name="ema"` is the default for sampling. With `use_ema=False`, it
+resolves to the raw network. With EMA enabled, a deferred raw network and its clone are
 built before their initial weight copy, so `build=False` raw configurations are
 supported.
 
@@ -366,7 +370,7 @@ resolution are restored on exit. Depth additions run after their training stage
 and remain in the model. The full depth schedule is checked before fitting;
 growth retains trained layers, optimizer state and old EMA values while new EMA
 weights start from the corresponding raw weights. See the
-[compatibility guide](../../../compatibility_migration.md).
+[transformer growth contract](../transformer/README.md#progressive-depth-api).
 
 ## Joint diffusion classification
 
@@ -731,6 +735,12 @@ use these IDs:
 
 All classifier stages, its token/regularizer, and its final head are always in
 the classifier group. Remaining variables form the generator group.
+
+Use `fit_joint(x=dataset, epochs=...)` for a single combined fit. The joint
+loss reaches both disjoint variable groups on each batch, and each group's
+optimizer maintains its own moments and update count. The return value is a
+Keras `History`; validation during that fit uses the joint test step. The two
+sequential calls below accept independent datasets and epoch budgets.
 
 ```python
 from diffusion.models.wrapper.diffusion_classifier_v2 import DiffusionClassifierV2

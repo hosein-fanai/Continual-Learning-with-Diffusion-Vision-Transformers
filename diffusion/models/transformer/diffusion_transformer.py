@@ -349,12 +349,12 @@ class DiffusionTransformer(ArgumentSaverModel): # DiT
                 ``num_classes`` softmax. ID 0 regularizes an existing label embedding consumed by
                 conditioning or tokens; its result is None when no label embedding is used.
                 ``[None]`` selects 0..N. Defaults to ``[]``.
-            cls_token_regularizer_kwargs (dict[str, object]): ``start`` and ``end`` are Python
-                token-slice bounds. Optional ``mlp_ratio`` adds a hidden Dense layer, and
-                ``activation_function`` selects its activation. Missing values default to ``None`` and
-                ``"tanh"``, respectively. ``train_type`` is ``"normal"``, ``"distil"``, or ``"both"``;
-                ``distil_type`` is ``"hard"`` or ``"soft"``. Defaults to ``{'start': 0, 'end': 1,
-                'train_type': 'normal', 'distil_type': 'hard'}``.
+            cls_token_regularizer_kwargs (dict[str, object]): Defaults to
+                ``{'start': 0, 'end': 1, 'train_type': 'normal', 'distil_type': 'hard'}``.
+                ``start`` and ``end`` are token-slice bounds. Setting ``mlp_ratio``
+                adds a hidden Dense layer whose activation defaults to tanh.
+                ``train_type`` accepts ``"normal"``, ``"distil"`` or ``"both"``;
+                ``distil_type`` accepts ``"hard"`` or ``"soft"``.
             final_ffn_activation_func (str | callable): Activation on the zero-initialized patch-output
                 projection. Defaults to ``'linear'``.
             use_refiner_cnn (bool): Add a two-convolution image-space refinement head after
@@ -1104,8 +1104,8 @@ class DiffusionTransformer(ArgumentSaverModel): # DiT
             layers_dicts (list[dict]): Source stages.
             base_dim (int): Width of source depth 0.
             skip_reshaper (bool): Ignore reshaper width changes. Defaults to ``False``.
-            kwargs (dict[str, object] | None): Connector options. A missing ``connect_type`` defaults to
-                ``"concat"``. Defaults to ``None``.
+            kwargs (dict[str, object] | None): Connector options. Defaults to ``None``.
+                An omitted ``connect_type`` uses ``"concat"``, which sums the selected widths.
 
         Returns:
             int: Sum of widths for last-axis concatenation, the common width

@@ -50,7 +50,16 @@ class TrialPerformancePruned(RuntimeError):
     """A coordinator decision to stop a finite, poorly performing trial."""
 
     def __init__(self, evidence: Mapping[str, object], evidence_path: Path | None = None) -> None:
-        """Retain JSON-safe partial metrics and their optional persisted location."""
+        """Retain an independent copy of the pruning decision.
+
+        Args:
+            evidence (Mapping[str, object]): Decision record containing
+                ``epoch``, ``metric`` and ``value`` for the exception message.
+            evidence_path (Path | None): Location of an existing record, if supplied.
+
+        Raises:
+            KeyError: One of the three message fields is missing.
+        """
 
         self.evidence = deepcopy(dict(evidence))
         self.evidence_path = evidence_path

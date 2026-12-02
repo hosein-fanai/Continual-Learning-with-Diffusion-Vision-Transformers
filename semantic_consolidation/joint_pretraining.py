@@ -16,7 +16,11 @@ class _ProjectorEarlyStopping(tf.keras.callbacks.Callback):
     """Keep the VI projector and its Adam state paired with a native best-weight restore."""
 
     def __init__(self, trainer: TMCLTrainer, stopping: tf.keras.callbacks.EarlyStopping) -> None:
-        """Observe the native callback immediately after it selects or restores a checkpoint."""
+        """Observe the native callback immediately after it selects or restores a checkpoint.
+
+        trainer holds the semantic variables. stopping is the ordinary restoring Keras
+        callback that owns best-epoch selection.
+        """
 
         super().__init__()
         self.trainer = trainer
@@ -24,7 +28,11 @@ class _ProjectorEarlyStopping(tf.keras.callbacks.Callback):
         self.snapshot = []
 
     def on_epoch_end(self, epoch: int, logs: dict | None = None) -> None:
-        """Capture exactly the trained epoch selected by this ordinary early-stopping callback."""
+        """Capture exactly the trained epoch selected by this ordinary early-stopping callback.
+
+        epoch is the zero-based Keras epoch. The paired callback's best_epoch and
+        best_weights select the snapshot. Its decision is used even when logs is None.
+        """
 
         # Keras may skip unmonitored epochs or wait until its configured start_from_epoch.
         if self.stopping.best_weights is not None and self.stopping.best_epoch == epoch and self.trainer.heads is not None:
@@ -32,7 +40,11 @@ class _ProjectorEarlyStopping(tf.keras.callbacks.Callback):
             self.snapshot = [(variable, variable.numpy()) for variable in variables]
 
     def on_train_end(self, logs: dict | None = None) -> None:
-        """Restore the semantic variables immediately after Keras restores the network."""
+        """Restore the semantic variables immediately after Keras restores the network.
+
+        The saved VI weights and representation optimizer state are restored in place.
+        Optional Keras logs are unused. An empty snapshot leaves the variables as trained.
+        """
 
         for variable, value in self.snapshot:
             variable.assign(value)
@@ -42,7 +54,11 @@ class JointPretraining:
     """Own the VI forward on the raw student and reuse the trainer's VI projector."""
 
     def __init__(self, wrapper: tf.keras.Model, trainer: TMCLTrainer, weight: float) -> None:
-        """Bind VI to the raw student while retaining the configured trainable block selection."""
+        """Bind VI to the raw student while retaining the configured trainable block selection.
+
+        wrapper supplies the ordinary raw student, trainer supplies semantic settings and
+        projector state, and weight scales VI within the joint objective.
+        """
 
         self.trainer = trainer
         self.settings = trainer.settings
@@ -59,7 +75,12 @@ class JointPretraining:
         self.metric = tf.keras.metrics.Mean(name="tmcl_pretrain_loss")
 
     def fit_callbacks(self, callbacks: list | tf.keras.callbacks.CallbackList | None) -> list:
-        """Pair each restoring EarlyStopping with the matching semantic state snapshot."""
+        """Pair each restoring EarlyStopping with the matching semantic state snapshot.
+
+        Pass callbacks as a list, a Keras CallbackList or None. None returns an empty
+        list. The returned list preserves callback order and inserts semantic-state
+        tracking immediately after each early stopper that restores its best weights.
+        """
 
         callbacks = callbacks.callbacks if isinstance(callbacks, tf.keras.callbacks.CallbackList) else callbacks
         result = []
@@ -71,7 +92,13 @@ class JointPretraining:
         return result
 
     def loss(self, images: tf.Tensor) -> tf.Tensor:
-        """Measure the projected multiview loss with gradients on the selected student variables."""
+        """Return the unweighted scalar VI loss for one model-coordinate NHWC batch.
+
+        images supplies float32 [B,H,W,C] in wrapper coordinates. Views share the raw
+        student and VI projector. The training wrapper applies the configured weight
+        to the returned float32 scalar when forming its total loss. A singleton returns
+        zero and skips projector creation because one row cannot estimate a correlation.
+        """
 
         # A singleton still trains the denoiser and classifier but cannot estimate a correlation.
         if int(tf.shape(images)[0]) < 2:
@@ -105,7 +132,11 @@ class JointPretraining:
         return loss
 
     def update_projector(self, tape: tf.GradientTape, total_loss: tf.Tensor) -> None:
-        """Apply this same minibatch objective to the projector's persistent TMCL optimizer."""
+        """Apply this same minibatch objective to the projector's persistent TMCL optimizer.
+
+        Use tape to differentiate total_loss with respect to the VI projector.
+        Disconnected gradients leave their parameter state untouched.
+        """
 
         # A first singleton minibatch has no VI projector or correlation objective.
         if self.trainer.heads is not None:
@@ -118,7 +149,13 @@ class JointPretraining:
 
 @contextmanager
 def joint_pretraining(wrapper: tf.keras.Model, trainer: TMCLTrainer, weight: float) -> Iterator[None]:
-    """Attach the weighted VI objective for one ordinary fit and release it on every exit."""
+    """Enable the hybrid v2 VI term during one ordinary raw-student fit.
+
+    A zero weight leaves the wrapper on its normal execution path. A nonzero
+    weight enables eager steps for the scoped adapter and binds the trainer's
+    persistent projector. Exiting the context restores the prior eager setting
+    and clears the cached train/test functions.
+    """
 
     # Explicitly disabling VI avoids augmentation, projector allocation and eager execution.
     if weight == 0:

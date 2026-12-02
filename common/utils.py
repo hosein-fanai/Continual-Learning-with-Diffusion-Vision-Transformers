@@ -34,11 +34,16 @@ def init(gpu_mem_limit: int | None = None) -> None:
     duplicate entries. Reuse the shared standard-library notebook path setup
     before importing TensorFlow through Python's normal module cache.
 
-    Call this after preparing dependencies. It does not install packages, change
-    device visibility, limit GPU memory, set a dtype policy, or seed randomness.
+    Args:
+        gpu_mem_limit (int | None): Optional TensorFlow logical-device memory
+            limit in MB for the first physical GPU. The default ``None`` skips
+            device configuration. A host without a GPU also skips this step.
+            Call before GPU initialization to apply the limit. If TensorFlow
+            raises RuntimeError during configuration, this helper prints the
+            error and returns.
 
     Returns:
-        None: Checkout paths are configured and TensorFlow is imported.
+        None: The working directory and import paths point to the checkout.
 
     Raises:
         OSError: The shared initializer cannot be read or the checkout cannot
@@ -265,7 +270,10 @@ def CL_plot(
 
 
 def _training_history_metric(name: str) -> str | None:
-    """Identify a validation metric's counterpart, including arbitrary phase prefixes."""
+    """Return the training key for a validation metric name, or None for other keys.
+
+    For example, val_loss maps to loss and gen_val_loss maps to gen_loss.
+    """
 
     # Ordinary Keras validation metrics prepend val_ to their training names.
     if name.startswith("val_"):
@@ -283,7 +291,11 @@ def _history_training_epochs(
     metric: str, 
     epochs_by_metric: Mapping[str, np.ndarray]
 ) -> np.ndarray | None:
-    """Use a validation metric's training counterpart or the longest training axis."""
+    """Look up a validation metric's training axis in epochs_by_metric.
+
+    Use the longest training series if the matching metric is absent. Return
+    None when the mapping contains no training series.
+    """
 
     partner = _training_history_metric(metric)
     # A matching training metric supplies the most specific timeline.
@@ -412,7 +424,18 @@ def _history_range_indices(
     reference_epochs: np.ndarray, 
     selection: slice
 ) -> np.ndarray:
-    """Slice dense observations and retain every sparse observation in the epoch window."""
+    """Select observation indices for a slice of the reference training timeline.
+
+    Args:
+        epochs (np.ndarray): Epoch coordinates carrying observations of one metric.
+        reference_epochs (np.ndarray): Training timeline to which the slice applies.
+        selection (slice): Requested interval, direction and stride. Dense series
+            use ordinary positional slicing. Sparse series retain every observation
+            within the selected time window in the requested direction.
+
+    Returns:
+        np.ndarray: Integer positions into epochs, possibly empty.
+    """
 
     # Dense pairs retain positional slicing, including its step.
     if np.array_equal(epochs, reference_epochs):

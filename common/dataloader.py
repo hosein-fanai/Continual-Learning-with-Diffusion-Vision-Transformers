@@ -1554,7 +1554,20 @@ def get_datasets(
 
 
             def official_test_loader(**loader_options: object) -> DatasetArrays:
-                """Retain all training rows and alias official test rows for task scoring."""
+                """Return all training rows and alias the official test pair for validation.
+
+                Args:
+                    **loader_options: Underlying dataset loader arguments. This
+                        adapter sets validation_ratio to zero for every task load.
+
+                Returns:
+                    DatasetArrays: Train images and labels, then the official
+                        test pair in both the validation and test positions.
+
+                Raises:
+                    ValueError: The loader returned missing or empty official test images
+                        or missing official test labels.
+                """
 
                 loader_options["validation_ratio"] = 0.0
                 arrays = loader(**loader_options)

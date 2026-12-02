@@ -772,6 +772,10 @@ class EnsembleAccuracy(metrics.Metric):
     ) -> tf.Tensor:
         """Average predictions after creating all retained timestep replicas.
 
+        The noisy image tensor spans every retained timestep in this mode.
+        Each classifier call is limited to ``prediction_batch_size`` rows, or
+        the original batch size when that option is None.
+
         The returned mean is in metric dtype and need not sum to one when head
         coefficients do not sum to one. With separate_probas=True a final softmax
         normalizes the null-plus-class-conditioned scores. This method does not update

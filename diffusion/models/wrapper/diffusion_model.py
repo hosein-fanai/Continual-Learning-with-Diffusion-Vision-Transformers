@@ -1569,14 +1569,23 @@ class DiffusionModel(ArgumentSaverModel):
         object.__setattr__(network, "_teacher_rebuild_trainability", dict(state))
 
     def _get_native_teacher_fit_state(self, teacher_name: TeacherName) -> tuple | None:
-        """Return the selected native network and its pre-attachment layer flags."""
+        """Look up the native fitting state saved for ``teacher_name``.
+
+        Returns the network and its pre-attachment layer flags, or ``None``
+        when the valid role has no saved state. An unknown role raises ValueError.
+        """
 
         self.get_teacher_network(teacher_name)
 
         return getattr(self, "_native_teacher_fit_states", {}).get(teacher_name)
 
     def _restore_native_teacher_fit_state(self, teacher_name: TeacherName) -> None:
-        """Restore intentional native fine-tuning flags before fitting or compiling."""
+        """Restore the saved layer flags on the native network attached to ``teacher_name``.
+
+        Raises:
+            ValueError: The role has no fine-tuning mask for its currently
+                attached teacher, or the mask no longer matches the layer graph.
+        """
 
         state = self._get_native_teacher_fit_state(teacher_name)
         # Fail before fitting if a replacement bypassed the attachment lifecycle.
@@ -1590,11 +1599,19 @@ class DiffusionModel(ArgumentSaverModel):
         teacher_name: TeacherName, 
         seed: int | None = None
     ) -> tf.keras.Model:
-        """Construct and compile an unattached native teacher with fresh training state.
+        """Rebuild the native teacher in role ``teacher_name`` as an unattached wrapper.
 
-        Current topology, vocabulary, diffusion settings and deliberate frozen layers
-        survive. Trainable layers start from their configured initializers, including
-        their nontrainable state, and optimizers are reconstructed without slots.
+        Retain its topology, vocabulary, diffusion settings and deliberately
+        frozen weights. Trainable layers get fresh initializer values, including
+        their nontrainable state. A supplied ``seed`` derives initializer seeds
+        by configuration path. With ``None``, retain configured seeds. If the
+        teacher's owner was compiled, compile from its recipe with fresh optimizers.
+
+        Raises:
+            ValueError: The role lacks a serializable native teacher or its
+                saved fine-tuning mask. Reconstruction also rejects a changed
+                graph, incompatible variables or conflicting frozen policies.
+                Errors from Keras construction and compilation propagate.
         """
 
         source = self.get_teacher_network(teacher_name)
@@ -2682,8 +2699,6 @@ class DiffusionModel(ArgumentSaverModel):
         are batched versions of that contract (or the documented prepared tuples).
         Raw preparation applies the wrapper's preprocessing, not loader-fitted statistics.
         None y uses dataset-carried labels; None x is forwarded for Keras input handling.
-        The returned History or evaluation scalars are Keras/Python result objects, not
-        an image tensor with a batch dtype.
 
         Args:
             x (tf.data.Dataset | object | None): Keras input yielding
@@ -2779,8 +2794,6 @@ class DiffusionModel(ArgumentSaverModel):
         are batched versions of that contract (or the documented prepared tuples).
         Raw preparation applies the wrapper's preprocessing, not loader-fitted statistics.
         None y uses dataset-carried labels; None x is forwarded for Keras input handling.
-        The returned History or evaluation scalars are Keras/Python result objects, not
-        an image tensor with a batch dtype.
 
         Args:
             x (tf.data.Dataset | object | None): Keras input yielding image and

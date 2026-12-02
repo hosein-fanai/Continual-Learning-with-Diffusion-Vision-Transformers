@@ -65,7 +65,12 @@ class TMCLBatchNormalization(tf.keras.layers.BatchNormalization):
 
     def call(self, inputs: tf.Tensor, mask: tf.Tensor | None = None, 
              training: bool | None = None) -> tf.Tensor:
-        """Preserve native differentiable normalization and correct only its EMA state."""
+        """Preserve native differentiable normalization and correct only its EMA state.
+
+        inputs is an unmasked [B,D] matrix. An explicit mask raises ValueError.
+        training=True with a trainable layer updates running statistics and requires at
+        least two rows.
+        """
 
         # Projection heads have no temporal mask or sequence-weighted BN semantics.
         if mask is not None:
@@ -87,7 +92,11 @@ class TMCLBatchNormalization(tf.keras.layers.BatchNormalization):
 
 
 def _linear(units: int, input_dim: int, use_bias: bool, seed: int, name: str) -> tf.keras.layers.Dense:
-    """Match PyTorch Linear's initialization distribution using native seeded RNG."""
+    """Match PyTorch Linear's initialization distribution using native seeded RNG.
+
+    Create a Dense layer with units outputs and optional bias via use_bias. input_dim sets
+    the uniform initialization bound. seed determines draws and name labels the layer.
+    """
 
     bound = float(1. / np.sqrt(input_dim))
     return tf.keras.layers.Dense(
@@ -107,6 +116,9 @@ def _projector(dimension: int, hidden: int, output: int, seed: int, name: str) -
     BatchNorm momentum .9 matches the released PyTorch update coefficient .1.
     Lightly's final linear has a bias; hidden linears followed by BN do not.
     Initializer distributions match PyTorch Linear, with TensorFlow RNG streams.
+
+    dimension is the input width, hidden sizes both hidden stages and output sets the
+    final projection width. seed determines initialization and name identifies the model.
     """
 
     layers = [tf.keras.layers.InputLayer(shape=tuple([dimension]), dtype="float32")]
@@ -125,7 +137,11 @@ def _projector(dimension: int, hidden: int, output: int, seed: int, name: str) -
 
 
 def _predictor(dimension: int, hidden: int, seed: int, name: str = "tmcl_predictor") -> tf.keras.Model:
-    """Build the released MI first-view predictor, including train-mode BN."""
+    """Build the released MI first-view predictor, including train-mode BN.
+
+    dimension sets both input and output width. hidden is the intermediate width. seed
+    controls initialization and name identifies the model.
+    """
 
     return tf.keras.Sequential([
         tf.keras.layers.InputLayer(shape=tuple([dimension]), dtype="float32"), 
@@ -143,8 +159,15 @@ def _predictor(dimension: int, hidden: int, seed: int, name: str = "tmcl_predict
 def build_tmcl_heads(feature_dim: int, settings: object, seed: int) -> dict[str, tf.keras.Model]:
     """Create fully built independent VI/MI projectors and first-view predictor.
 
-    The caller owns session-level reset and native checkpoint restoration.
+    Each projector maps [B,feature_dim] to [B,projector_dim], with intermediate
+    width projector_hidden. Predictors preserve projector_dim through a hidden
+    layer of width predictor_hidden. The returned dictionary contains ``vi``,
+    ``mi``, ``predictor`` and, for nonzero SI weight, ``si_predictor``.
+    The trainer owns session-level reset and native checkpoint restoration.
     Building without training calls leaves BN running statistics untouched.
+
+    settings supplies widths and the SI enablement flag. seed determines distinct
+    initialization streams for each head.
     """
 
     heads = {
@@ -176,6 +199,20 @@ def modulation_decay_vector(bank: object, start: float, end: float) -> tf.Tensor
     attention/MLP projections in a block share its coefficient; both gain and
     bias vectors use the resulting mask. Lightly's length-one cosine returns
     the end value rather than the start value.
+
+    Args:
+        bank: Ordered modulation sites with per-site parameter shapes and
+            contiguous selected block indices starting at zero.
+        start (float): First selected block's coefficient for a multiblock bank.
+        end (float): Last selected block's coefficient. A single block uses end.
+
+    Returns:
+        tf.Tensor: Float32 vector of length equal to the sum of all site sizes.
+            Every coordinate belonging to the same block shares its coefficient.
+
+    Raises:
+        ValueError: The bank has no sites or the block identities are malformed
+            or reordered.
     """
 
     keys = [str(site["key"]).split("/")[0] for site in bank.sites]
@@ -204,10 +241,12 @@ class TMCLPhase(tf.keras.Model):
 
     ``images`` contains clean images in native model coordinates. Pretraining
     and acquisition use current-session images only; consolidation may append
-    an explicitly enabled generated suffix. Labels are used only for
-    acquisition. Consolidation samples rows uniformly, independently of all
-    retained class IDs. The owning trainer validates source provenance and
-    keeps update budgets based on the current cohort alone.
+    an explicitly enabled generated suffix. Acquisition uses aligned current
+    class IDs. Consolidation samples VI/MI rows uniformly, independently of
+    the selected modulation IDs. When the primary joint loss is enabled,
+    a separate supervised stream uses ``joint_images`` and ``joint_labels``.
+    The trainer checks input alignment and sizes the budget from the current
+    cohort. The caller owns the provenance of the supplied images.
 
     ``heads`` has keys ``vi``, ``mi``, ``predictor`` and optional ``si_predictor``.
     It survives initial pretraining into the same session's consolidation;
@@ -234,18 +273,28 @@ class TMCLPhase(tf.keras.Model):
 
         Args:
             adapter: Native clean-feature adapter with a retained modulation bank.
-            images: Current clean native NHWC images, then optional generated rows.
-            labels: Aligned sparse class IDs for acquisition; otherwise ignored.
+            images: At least two native NHWC images in model coordinates, cast
+                to float32. Any generated consolidation images occupy a suffix.
+            labels: Aligned one-dimensional integer class IDs for acquisition.
+                Outside acquisition this may be None.
             classes: New acquisition classes, or all retained MI gate IDs.
             settings: TMCLSettings containing objective, batch and head controls.
             phase: ``pretrain``, ``acquisition`` or ``consolidation``.
             seed: Explicit independent sampler/augmentation/head seed.
-            generated_examples: Number of appended generated consolidation rows.
-            heads: Optional existing projector mapping from the same session.
-            previous: Frozen previous-session adapter and VI projector, or None initially.
-            joint_images: Optional separate full-current-prefix supervised model-coordinate pool.
-            joint_labels: Aligned global class IDs for that supervised pool.
-            joint_loss: Optimizer-free differentiable primary-loss callback used only in consolidation.
+            generated_examples: Number of appended generated consolidation rows,
+                default zero. Count only the generated suffix of images.
+            heads: Reusable projector/predictor mapping. None creates the required
+                heads in representation phases. Acquisition uses the modulation bank.
+            previous: Independent frozen previous-session adapter and VI projector.
+                Defaults to None. SI requires both this snapshot and nonzero SI weight.
+            joint_images: Independent supervised NHWC image pool in model coordinates,
+                default None. A consolidation step samples its own batch with replacement.
+            joint_labels: Aligned native classifier output columns for the supervised pool,
+                default None.
+                TMCLTrainer maps global IDs to columns when the native head grows.
+            joint_loss: Optimizer-free callback used with a nonzero consolidation joint
+                coefficient. Defaults to None. Supply it with both supervised arrays.
+                It returns scalar loss, noise_loss, classifier_loss and barlow_loss.
 
         Raises:
             ValueError: For incompatible cohort, phase, gate or head structure.
@@ -394,7 +443,7 @@ class TMCLPhase(tf.keras.Model):
 
         @tf.function(input_signature=signature, autograph=False, jit_compile=False)
         def augment(images: tf.Tensor, seed: tf.Tensor) -> tuple[tf.Tensor, ...]:
-            """Apply the captured stateless policy without entering the model."""
+            """Return acquisition or representation views of images using the supplied seed."""
 
             # RGB acquisition retains flips; native MNIST uses black-padded translations.
             if acquisition:
@@ -410,7 +459,7 @@ class TMCLPhase(tf.keras.Model):
 
     @property
     def metrics(self) -> list[tf.keras.metrics.Metric]:
-        """Expose objective means to the normal Keras fit/callback lifecycle."""
+        """Return Keras mean trackers for loss, VI, MI, SI, OPL and optional joint loss."""
 
         trackers = [self.loss_tracker, self.vi_tracker, self.mi_tracker, self.si_tracker, self.opl_tracker]
         # The default VI/MI protocol retains its existing metric names.
@@ -419,7 +468,11 @@ class TMCLPhase(tf.keras.Model):
         return trackers
 
     def _draw(self) -> tuple[tf.Tensor, int | None, int]:
-        """Draw image-pool rows without consulting historical gate identities."""
+        """Draw image-pool rows without consulting historical gate identities.
+
+        Acquisition raises RuntimeError if 1024 Bernoulli draws fail to give the selected
+        class a positive pair and an out-of-class row.
+        """
 
         batch_size = self.settings.batch_size
         self._last_generated_draws = 0
@@ -447,7 +500,11 @@ class TMCLPhase(tf.keras.Model):
         return tf.convert_to_tensor(self.images[rows]), None, 0
 
     def _variables(self, focus: int | None) -> list[tf.Variable]:
-        """Select gates for OPL or native feedforward/head parameters for VI/MI."""
+        """Select gates for OPL or native feedforward/head parameters for VI/MI.
+
+        focus identifies the acquisition class whose gate pair may change. Representation
+        phases use the selected backbone and active heads.
+        """
 
         # Only the active new-class gate receives an acquisition gradient.
         if self.phase == "acquisition":
@@ -479,7 +536,10 @@ class TMCLPhase(tf.keras.Model):
         return list(self.heads["mi"].trainable_variables) + list(self.heads["predictor"].trainable_variables)
 
     def _barlow(self, views: tuple[tf.Tensor, ...]) -> tf.Tensor:
-        """Apply the exact released multiview reduction with configured scaling."""
+        """Apply the exact released multiview reduction with configured scaling.
+
+        views contains aligned projected matrices in augmentation order.
+        """
 
         return multiview_barlow_loss(
             views, off_diagonal_weight=self.settings.redundancy_weight, 
@@ -492,6 +552,18 @@ class TMCLPhase(tf.keras.Model):
         ``data`` is an ignored step-ID batch. Sampler state and counters are
         explicit; this initial implementation checkpoints only session boundaries.
         Stopped MI views retain training-mode BN updates as in upstream no_grad.
+
+        Returns:
+            dict[str, tf.Tensor]: Current scalar Keras metric means. Running
+                averages are distinct from the per-step component values in trace.
+
+        Raises:
+            RuntimeError: Called outside eager execution or acquisition sampling
+                cannot produce a valid positive/negative minibatch.
+            ValueError: The primary-loss callback returns an incompatible
+                mapping or a selected optimizer group has no connected gradients.
+            tf.errors.InvalidArgumentError: A checked objective is nonfinite
+                or a supervised loss component is not scalar.
         """
 
         # The scoped native modulation adapter and sampler require eager execution.

@@ -65,8 +65,14 @@ def cli(argv: Sequence[str] | None = None) -> int:
         status (int): Zero after successful loading or training. No model is returned.
 
     Raises:
-        SystemExit: ArgumentParser displays help or rejects missing/invalid options.
-        Exception: File, YAML, Config, or training failures propagate to the caller.
+        SystemExit: argparse exits with status 0 for help or 2 for invalid
+            command-line arguments.
+        FileNotFoundError: The configuration path does not exist.
+        yaml.YAMLError: The file contains malformed YAML or a duplicate
+            explicit mapping key.
+        TypeError: A configuration section has the wrong type or an unknown
+            field. Value and training errors from the selected pipeline also
+            propagate to the caller.
     """
 
     args = build_parser().parse_args(argv)

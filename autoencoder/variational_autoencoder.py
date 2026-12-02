@@ -1738,11 +1738,13 @@ class VariationalAutoencoder(models.Model):
         contains logged numeric values rather than image or latent tensors.
 
         Args:
-            x (numpy.ndarray | tf.Tensor): Flat samples shaped
-                ``[samples, data_dim]``.
-            y (numpy.ndarray | tf.Tensor | None): One-hot labels [samples, class_num]. Defaults to ``None``,
-                required for unconditional mode and invalid for conditional mode. Conditional observations
-                after resampling update seen_classes.
+            x (numpy.ndarray | tf.Tensor): Nonempty numeric features shaped
+                ``[samples, data_dim]``. Forward computation uses the model's
+                compute dtype. The helper does not normalize the features.
+            y (numpy.ndarray | tf.Tensor | None): Leave at the default
+                ``None`` for an unconditional VAE. A conditional VAE requires
+                numeric one-hot rows shaped ``[samples, class_num]``.
+                Classes present after resampling update ``seen_classes``.
             train_num (int): ``-1`` uses the input once
                 without resampling.
                 Any positive value samples exactly that many indices with
@@ -1974,6 +1976,10 @@ def run_self_tests() -> dict[str, str]:
     Returns:
         dict[str, str]: ``{"VariationalAutoencoder": "passed"}`` after all
         assertions succeed.
+
+    Raises:
+        AssertionError: A forward pass, sampled batch, metric, weight
+            restoration, or expected validation failure violates a checked contract.
     """
 
     from pathlib import Path

@@ -5,7 +5,15 @@ from functools import partial
 
 
 def joint_loss_for_network(wrapper: object, network_name: str) -> Callable:
-    """Bind the primary objective to the same live weights as the TMCL representation."""
+    """Return the wrapper's differentiable primary-loss callable for raw or EMA weights.
+
+    network_name selects raw or ema. EMA requires a separate enabled branch.
+    Any unsupported selection raises ValueError. Calling the bound wrapper
+    objective with model-coordinate images [B,H,W,C], integer output columns [B]
+    and a corruption seed returns scalar loss, noise_loss, classifier_loss and
+    barlow_loss tensors. Its training flag defaults to True. Validation passes
+    False to measure these losses in inference mode.
+    """
 
     # Raw retains the public wrapper hook used by ordinary trainers and test doubles.
     if network_name == "raw":

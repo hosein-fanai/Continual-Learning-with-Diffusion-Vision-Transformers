@@ -706,7 +706,21 @@ def _predict_diffusion_classes(
 def _predict_diffusion_classes_on_network(
     model: DiffusionClassifier, x: np.ndarray, y: np.ndarray, batch_size: int, network_name: str, verbose: bool = False
 ) -> np.ndarray:
-    """Predict with an explicit native branch and the wrapper's configured classifier corruption."""
+    """Run one primary-head prediction per image with the selected native branch.
+
+    Args:
+        model (DiffusionClassifier): V1 or V2 wrapper supplying preprocessing
+            and the configured evaluation corruption.
+        x (np.ndarray): Nonempty batch of raw images in loader coordinates.
+        y (np.ndarray): Aligned sparse labels used when preparing V2 inputs.
+        batch_size (int): Maximum images per prediction call.
+        network_name (str): Wrapper branch passed to get_network.
+        verbose (bool): Display image progress. Default False.
+
+    Returns:
+        np.ndarray: Concatenated class scores with one row per image and one
+            column per active classifier output, in the network's output dtype.
+    """
 
     y = np.asarray(y).reshape(-1)
     network = model.get_network(network_name)
@@ -755,7 +769,23 @@ def _ordinary_accuracy_row(
     model: tf.keras.Model, inputs: np.ndarray, labels: np.ndarray, learned_groups: Sequence[Sequence[int]], 
     total_group_num: int, batch_size: int, diffusion_classifier: bool, verbose: bool | int
 ) -> tuple[float, list[float]]:
-    """Score the classifier and return both example-weighted and per-task accuracies."""
+    """Score the classifier and return example-weighted and per-task accuracies.
+
+    Args:
+        model (tf.keras.Model): Standalone classifier or attached diffusion classifier.
+        inputs (np.ndarray): Aligned observations in the model's evaluation coordinates.
+        labels (np.ndarray): Sparse or one-hot targets accepted by _label_ids.
+        learned_groups (Sequence[Sequence[int]]): Class IDs in each learned task.
+        total_group_num (int): Full row width, including any future tasks.
+        batch_size (int): Prediction chunk size for the diffusion branch.
+        diffusion_classifier (bool): Use wrapper inference and map target IDs to
+            head columns when true. Otherwise use the model's predict method.
+        verbose (bool | int): Inference progress setting.
+
+    Returns:
+        tuple[float, list[float]]: Fraction correct across all examples and a
+            task-ordered row with NaN for groups without observations.
+    """
 
     label_ids = _label_ids(labels)
     # A diffusion classifier can map dataset class IDs into a different output-column order.
@@ -771,7 +801,18 @@ def _ordinary_accuracy_row(
 
 def _accuracy_by_task(correct: np.ndarray, label_ids: np.ndarray, learned_groups: Sequence[Sequence[int]], 
                       total_group_num: int) -> tuple[float, list[float]]:
-    """Aggregate one classifier pass into its example-weighted total and task-specific rows."""
+    """Aggregate aligned Boolean correctness values into task accuracies.
+
+    Args:
+        correct (np.ndarray): One correctness value per observation.
+        label_ids (np.ndarray): Class IDs aligned with correct.
+        learned_groups (Sequence[Sequence[int]]): Class sets in task order.
+        total_group_num (int): Number of entries in the returned row.
+
+    Returns:
+        tuple[float, list[float]]: Mean over observations and one mean per
+            observed task. Unseen groups and groups without examples yield NaN.
+    """
 
     row = [np.nan] * total_group_num
     for group_index, group in enumerate(learned_groups):
@@ -1703,7 +1744,10 @@ def _run_continual_tasks(
             restore and finish hooks for a fresh-optimizer, accuracy-only V1 run.
         semantic_consolidation (Mapping[str, object] | None): Optional serialized
             enabled hybrid or hybrid_v2 TMCL configuration. None retains ordinary training.
-            Semantic phases use current real images and completed-task recovery.
+            Acquisition uses the current real classes. Consolidation may include
+            generated old-class images when requested. A positive joint loss
+            uses current real and selected ordinary replay rows as supervision.
+            Checkpoint recovery takes place at completed task boundaries.
         max_tasks (int | None): Stop after this many scheduled tasks, retaining
             the full vocabulary and data split. Metrics cover the executed prefix.
             None executes every task.
@@ -1711,9 +1755,10 @@ def _run_continual_tasks(
             validation accuracy across the learned task groups falls below this
             fraction. Uses the selected classifier readout. None disables pruning.
         semantic_tensorboard_path (str | None): Directory for task and phase TMCL events.
-        on_task_accuracy: Optional observer of the task count and validation mean at each cutoff check.
-            An observer with a checkpoint method also receives the deployed validation readout
-            during student joint and semantic training.
+        on_task_accuracy (Callable[[int, float], None] | None): Optional observer
+            of the learned task count and task-balanced validation fraction before
+            each task-end cutoff check. An observer with a checkpoint method can
+            also receive single-pass joint and semantic validation measurements.
         joint_prefix: An authenticated two-task campaign request to capture or load task one's ordinary V1 fit.
         verbose (bool | int): Training/reporting verbosity, replay-generation progress,
             generated-sample variation metrics, and whether task summaries and history
@@ -3721,7 +3766,12 @@ def _run_continual_tasks(
     phase_event_observer = getattr(on_task_accuracy, "semantic_event", None)
 
     def report_phase_accuracy(phase: str, epoch: int) -> None:
-        """Check each seen task with a single primary-head prediction per held-out image."""
+        """Report single-pass validation accuracy for the named phase and one-based epoch.
+
+        For cached hybrid_v2 acquisition after task one, restrict the validation
+        rows and prediction columns to previously learned classes. Other phase
+        checks cover all learned groups. The observer receives the measurement.
+        """
 
         from common.trainer import _report_evaluation_random_streams
 
@@ -4920,7 +4970,12 @@ def _run_continual_tasks(
                 warmup = student_fit_kwargs.get("denoiser_warmup_epochs", 0)
 
                 def check_joint_epoch(epoch: int, logs: dict | None = None) -> None:
-                    """Check the joint classifier once the denoiser-only schedule has finished."""
+                    """Report a one-based joint checkpoint after denoiser warmup.
+
+                    Keras supplies the zero-based epoch. Its optional logs mapping
+                    (default None) is ignored because this callback measures its
+                    own held-out readout.
+                    """
 
                     # The classifier starts updating after the denoiser-only prefix.
                     if epoch >= warmup:
@@ -5024,7 +5079,13 @@ def _run_continual_tasks(
             semantic_timing = semantic_trainer.options.replay_generation_timing
 
             def generate_semantic_pool(target_task_index: int) -> tuple[np.ndarray, np.ndarray, dict]:
-                """Sample the current student at this event for one explicitly named consolidation."""
+                """Sample replay for the zero-based destination target_task_index.
+
+                Returns:
+                    tuple[np.ndarray, np.ndarray, dict]: Generated images, aligned
+                        old-class labels, and generation provenance including the
+                        source branch fingerprint, seed and replay timing.
+                """
 
                 classes = [label for group in internal_task_groups[:target_task_index] for label in group]
                 count = int(matched_current_counts[target_task_index] * len(classes)

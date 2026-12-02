@@ -9,7 +9,12 @@ from common.runtime import derive_seed
 
 
 def _teacher_graph(network: tf.keras.layers.Layer) -> tuple[dict, dict]:
-    """Index distinct layers and every parent edge, preserving shared-layer identity."""
+    """Return two maps for the layer graph rooted at ``network``.
+
+    The first maps structural paths to layer objects. The second maps each
+    path to its direct children's paths. A shared layer has one canonical path
+    even when several parents refer to it.
+    """
 
     result = {}
     paths = {}
@@ -17,7 +22,7 @@ def _teacher_graph(network: tf.keras.layers.Layer) -> tuple[dict, dict]:
 
 
     def visit(layer: tf.keras.layers.Layer, path: str) -> str:
-        """Record the first path and retain edges from every additional parent."""
+        """Register ``layer`` at its first ``path`` and return that path on repeat visits."""
 
         # Shared graph layers own one fine-tuning flag and one set of values.
         if id(layer) in paths:
@@ -44,7 +49,14 @@ def _teacher_layer_order(
     layers: dict, 
     children: dict
 ) -> list[str]:
-    """Order every parent before a shared child so trainable setters cannot overwrite it."""
+    """Order the paths in ``layers`` using the parent-to-child edges in ``children``.
+
+    Applying trainable flags in this order lets each shared child receive
+    its own final flag after all its parents' setters have run.
+
+    Raises:
+        ValueError: A cycle in layer ownership prevents a parent-first ordering.
+    """
 
     pending = dict.fromkeys(layers, 0)
     for descendants in children.values():
@@ -70,10 +82,16 @@ def teacher_layer_trainability(
     network: tf.keras.layers.Layer, 
     layer_states: tuple | list | None = None
 ) -> dict[str, bool]:
-    """Capture structural layer flags, optionally using pre-attachment object/flag pairs.
+    """Map each layer path in ``network`` to its fine-tuning flag.
 
-    Supplied states avoid reading the globally frozen flags of an attached teacher.
-    Shared layer objects are recorded once; no source flags or values are changed.
+    With ``layer_states=None``, read each layer's current flag. Pass saved
+    (layer object, flag) pairs in ``layer_states`` to recover the fine-tuning
+    policy of an attached teacher whose layers are now frozen for inference.
+    A shared layer is recorded once.
+
+    Raises:
+        ValueError: A layer currently owned by the teacher has no entry in
+            the supplied object/flag pairs.
     """
 
     overrides = None if layer_states is None else {id(layer): bool(flag) for layer, flag in layer_states}
@@ -92,12 +110,11 @@ def teacher_layer_trainability(
 
 
 def materialize_teacher_trainability(network: tf.keras.layers.Layer) -> dict[str, bool]:
-    """Build a native teacher before its initial mask is captured, preserving frozen parents.
+    """Build the native teacher ``network`` and return its complete initial mask.
 
-    Progressive native networks can be marked built while appended layers still
-    create children lazily. Existing flags are retained by object identity; newly
-    created descendants inherit any frozen ancestor before the complete mask is
-    restored. This is an initial attachment operation, not a relaxed restore path.
+    Appended layers can create children lazily during this build. Preserve
+    existing flags by object identity. A newly created descendant of a frozen
+    ancestor inherits that freeze. Apply the full mask before returning it.
     """
 
     original_layers, _ = _teacher_graph(network)
@@ -126,7 +143,15 @@ def restore_teacher_trainability(
     network: tf.keras.layers.Layer, 
     state: dict[str, bool]
 ) -> None:
-    """Restore parent-before-child flags only when the complete layer topology matches."""
+    """Apply ``state`` to the layers of ``network`` in parent-before-child order.
+
+    Each key in ``state`` is a structural layer path and its value is the
+    trainability flag to set at that path.
+
+    Raises:
+        ValueError: Saved paths differ from the current layer paths, or
+            the ownership graph is cyclic. Both checks precede mutation.
+    """
 
     layers, children = _teacher_graph(network)
     # Reattachment must not apply an old mask to a different topology.
@@ -144,12 +169,21 @@ def copy_frozen_teacher_weights(
     candidate: tf.keras.layers.Layer, 
     state: dict[str, bool]
 ) -> None:
-    """Retain all variables owned by frozen layers and leave other initial values fresh.
+    """Copy frozen variables from ``source`` into the rebuilt ``candidate``.
+
+    The path-to-flag mapping ``state`` identifies the fine-tuning policy.
+    The copy includes variables under frozen ancestors, while values in
+    trainable layers keep their fresh initialization.
 
     Structural paths distinguish identically named nested layers. Direct variable
     ownership prevents a trainable parent from hiding a frozen child's batch-normalization
     statistics, or from copying a trainable child's weights. Shape and shared-variable
     correspondence are checked before assigning values to the unattached candidate.
+
+    Raises:
+        ValueError: The mask, layer topology, types, variable counts, shared
+            identities, shapes or dtypes are incompatible. A shared variable
+            must have the same frozen policy through each owning layer.
     """
 
     source_layers, source_children = _teacher_graph(source)
@@ -214,18 +248,18 @@ def fresh_teacher_config(
     config: object, 
     seed: int | None = None
 ) -> object:
-    """Copy configuration and optionally derive explicit seeds without changing global RNG.
+    """Deep-copy ``config``, optionally deriving seeds for individual fields.
 
-    None preserves each configured initializer seed. A supplied seed replaces nested
-    scalar seed settings deterministically, including native model and Keras initializer
-    seeds; all other constructor settings retain their configured values.
+    With ``seed=None``, keep each configured seed. Otherwise derive nested
+    scalar seed fields deterministically from the supplied seed and their
+    paths, including native model and Keras initializer settings.
     """
 
     def copy_value(
         value: object, 
         path: tuple
     ) -> object:
-        """Recursively copy configuration containers and replace declared seed fields."""
+        """Copy ``value`` at the key/index ``path`` used to derive nested seeds."""
 
         # Serialized models and initializers declare their own scalar seed fields.
         if isinstance(value, dict):

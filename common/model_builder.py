@@ -876,7 +876,8 @@ def get_model(
             ``model.name`` creates a classifier-only bundle; buffer replay and
             classifier-only bundles set ``generative_model`` to ``None``.
             Configured weights initialize the replay model when present,
-            otherwise the returned classifier.
+            otherwise the returned classifier. For VAE continual replay, choose
+            ``vae`` with an external classifier that grows as classes arrive.
 
     Raises:
         TypeError: If positional/direct options conflict or a model option is
@@ -884,6 +885,8 @@ def get_model(
         ValueError: If a model, wrapper, optimizer, schedule, or architecture
             selection is unsupported, lacks required dataset sizing, or
             ``pad`` is negative/incompatible with the selected input type.
+            Continual ``vae_classifier`` is rejected because its fixed attached
+            head exposes classes outside the current task vocabulary.
 
     Side Effects:
         Configured runtime settings install global RNG/dtype/determinism

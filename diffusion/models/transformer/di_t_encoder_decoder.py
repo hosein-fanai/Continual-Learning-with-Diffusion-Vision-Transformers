@@ -79,7 +79,8 @@ class DiTEncoderDecoder(DiffusionTransformer):
                 component ``*_kwargs``. Flat values in ``**kwargs`` override equal nested keys. ``None``
                 uses transformer defaults. ``use_unpatchify`` is forced to false because the attached
                 decoder exclusively owns the composite output head. Defaults to ``None``.
-            decoder_kwargs (dict[str, object] | None): :class:`DiTDecoder` arguments. Shared class,
+            decoder_kwargs (dict[str, object] | None): :class:`DiTDecoder` arguments. Defaults to
+                ``None``, which supplies no decoder overrides. Shared class,
                 schedule, image, patch, token-width, and condition-width values default to the encoder.
                 Encoder feature dimensions and grids are derived from the actual encoder; explicitly
                 supplied metadata must match. A supplied ``build`` value is ignored because this model
@@ -93,7 +94,6 @@ class DiTEncoderDecoder(DiffusionTransformer):
                 as cross-attention queries require matching encoder/decoder class and distillation token
                 settings; attention values may differ in length. Configure KL bottlenecks and token
                 regularizers on the encoder, because generic wrapper losses read the encoder metadata.
-                Defaults to ``None``.
             build (bool): Build the four-input symbolic graph immediately. ``False`` defers building
                 until :meth:`build` or the first Keras call. Defaults to ``True``.
             **kwargs (object): Flat transformer arguments plus standard Keras

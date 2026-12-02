@@ -332,11 +332,13 @@ Constructor values and appended depth specifications are included in
 rebuild the topology used for EMA cloning; learned state still transfers
 through normal Keras weight/model saving or `set_weights`.
 
-For a dynamically grown U-Net, each `add_class()` also updates the saved
-`num_classes` to the current width and expands every enabled main/classifier
-auxiliary softmax plus the final classifier and distillation heads. Continual
-restoration additionally requires the wrapper's persisted zero-based
-`seen_classes` mapping; it restores label identity and enables later growth.
+For class-incremental training, initialize the U-Net with `num_classes=None`.
+When the wrapper discovers new labels, it reconstructs the built network
+with the expanded label embedding and classifier heads, preserving the old
+rows and output columns. The saved `num_classes` records the resulting width.
+Reload the wrapper's zero-based `seen_classes` mapping to recover label
+identity and continue growing. Calling `add_class()` directly on a built U-Net
+raises `ValueError`.
 
 `cls_token_regularizer_ids` and classifier `clf_` names are retained for
 compatibility with the existing wrappers even though the convolutional model

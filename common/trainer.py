@@ -793,6 +793,8 @@ def _fit_with_callback_cleanup(
         TrainingDiverged: Re-raised after closing each owned TensorBoard writer once.
         tf.errors.ResourceExhaustedError: Re-raised with the same cleanup. Cleanup
             failures are exception notes; other fitting exceptions propagate normally.
+        ValueError: A returned metric series has a different length from its
+            recorded epoch coordinates.
     """
 
     phase_groups = [(key, fit_kwargs[key]) for key in ("gen_kwargs", "clf_kwargs")
@@ -927,7 +929,9 @@ def train_model(
         _run_state (dict[str, object] | None): Internal mutable output holder.
             Default None. When supplied, receives the concrete ``results_path``
             so direct ``main`` calls can report into the same run directory.
-        on_task_accuracy: Optional observer of the selected continual validation mean before task pruning.
+        on_task_accuracy (Callable[[int, float], None] | None): Optional observer
+            of the learned task count and mean validation accuracy in [0, 1]
+            before the continual learner applies its configured threshold.
         **kwargs (object): Direct-mode settings described by
             ``_resolve_training_options``, including epochs/batching, runtime seed,
             callbacks/logging, artifact switches, ``fit_method``/``fit_kwargs``, and
@@ -2786,7 +2790,9 @@ def main(
             specialist. Live specialists are excluded from configuration YAML.
             Defaults to ``None``.
             None supplies no noise specialist.
-        on_task_accuracy: Optional runtime observer of each continual task's validated pruning metric.
+        on_task_accuracy (Callable[[int, float], None] | None): Optional callback
+            receiving the completed task count and task-balanced validation accuracy
+            (a fraction) before the continual learner applies its configured cutoff.
         **kwargs (object): Direct dataset/model/training/reporting settings. Task
             defaults to ``"legacy"``; continual calls use ``task="continual"``
             and ``continually_learn_kwargs``. Direct runtime defaults include
@@ -2800,7 +2806,11 @@ def main(
         dict[str, object]: ``model`` (trained model or updated bundle), ``history``
         (epoch/task metrics), ``evaluations`` (final report mapping), and
         ``results_path`` (the resolved artifact directory, possibly None for direct
-        calls with every file consumer disabled). Models remain live objects.
+        calls with every file consumer disabled). Standalone TMCL returns the
+        same four keys: ``model["continual_details"]`` holds checkpoint paths
+        and readout evidence, ``history["tmcl_sessions"]`` holds session records,
+        and ``evaluations["tmcl"]`` holds the measured results. Its training and
+        readout model instances are released after use.
         The call can load data/weights, set process-wide runtime state, train,
         display plots, and write the configured artifacts.
 

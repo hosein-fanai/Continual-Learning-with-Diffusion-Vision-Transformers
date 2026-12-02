@@ -9,7 +9,10 @@ import tensorflow as tf
 
 
 def weight_digest(variables: list[tf.Variable]) -> str:
-    """Hash ordered tensor shapes, dtypes and values without depending on names."""
+    """Hash ordered tensor shapes, dtypes and values without depending on names.
+
+    The order of variables defines the digest. The result is a hexadecimal SHA-256 string.
+    """
 
     digest = hashlib.sha256()
     for variable in variables:
@@ -21,7 +24,12 @@ def weight_digest(variables: list[tf.Variable]) -> str:
 
 
 def json_value(value: object) -> object:
-    """Convert nested NumPy records to strict JSON values, using null for nonfinite floats."""
+    """Convert a numeric record value to objects accepted by strict JSON encoding.
+
+    Recursively convert NumPy scalars to Python scalars, arrays and tuples to lists,
+    and mapping keys in dictionaries to strings. Nonfinite Python or NumPy real
+    floats map to None. Other object types pass through to the caller's encoder.
+    """
 
     # Preserve mapping fields while recursively converting their values.
     if isinstance(value, dict):

@@ -2080,7 +2080,9 @@ class ContinuallyLearnConfig(KwargsMixin):
             Defaults to ``None``, which executes every task.
         min_task_average_accuracy (float | None): Minimum validation accuracy
             as a fraction, averaged equally across learned tasks at each boundary.
-            Prune when the mean falls below this value. None disables pruning.
+            Prune when the mean falls below this value. Equality passes. The
+            optional accuracy callback receives the task count and unrounded mean
+            before pruning. None disables this threshold.
         task_size (int): Positive number of classes per automatically built task. The
             default ``1`` starts with one class and adds one class at every task. Defaults
             to ``1``.
@@ -2102,7 +2104,10 @@ class ContinuallyLearnConfig(KwargsMixin):
             ``True``.
         reinstantiate_optimizer (bool): Reset the ordinary diffusion student's optimizer
             before each task fit, preserving its configured schedule and clipping.
-            Independent TMCL optimizer state is unaffected. Defaults to ``False``.
+            Supports ordinary V1 diffusion fitting without a mutable previous
+            teacher. Task checkpoint saving and resuming cannot be combined with
+            this option. Independent TMCL optimizers keep their own state.
+            Defaults to ``False``.
         use_buffer (bool): Use fixed-size sample replay instead of a generative replay
             model. Defaults to ``False``.
         buffer_kwargs (dict[str, object] | None): ReplayBuffer settings maxlen, sample_num,

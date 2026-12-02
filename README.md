@@ -2,8 +2,9 @@
 
 This TensorFlow 2.20 / Keras 3 research codebase combines two related workflows:
 
-- class-incremental CIFAR learning with ordinary fine-tuning, replay-buffer
-  rehearsal, or conditional-VAE generative replay; and
+- class-incremental learning with fine-tuning, stored examples, or generated
+  replay from a conditional VAE or diffusion model, with optional semantic
+  consolidation for a DiT classifier; and
 - conditional image diffusion with configurable transformer/U-Net networks,
   optional joint classification, EMA evaluation, classifier-free guidance,
   sampling, and training curricula over timesteps or resolution.
@@ -34,6 +35,15 @@ so a target module is not imported twice during registered Keras self-tests.
 Lazy Keras registry proxies also let package-only imports restore registered
 Keras models as their canonical Python classes.
 
+The supplied `default.yaml` selects a CIFAR-10 CNN, a 20% validation split
+and 20 training epochs. Loading it checks the YAML and constructs the typed
+configuration. Training also loads data, builds the model and writes the
+requested artifacts. For a first run with synthetic data, the
+[minimal diffusion model](#minimal-diffusion-model) below fits one batch
+and samples three images without downloading a dataset. For continual
+training, start with the [configuration guide](files/configs/README.md)
+and the [continual learner guide](common/README.md#continual-learning).
+
 ## Contents
 
 - [Environment](#environment)
@@ -50,28 +60,20 @@ Keras models as their canonical Python classes.
 
 ### Run in a hosted notebook
 
-Open the notebook, connect to a **GPU** runtime, then choose **Runtime > Run all**.
-The first cell downloads the repository if needed and prepares TensorFlow 2.20.0
-and Keras 3.11.2 before importing the project. An existing checkout is reused.
-Maintained notebook launch links load their corresponding files from GitHub.
+Choose a GPU runtime for training. In notebooks with the shared setup cell,
+run it before the scientific imports. It locates or downloads the checkout
+and prepares TensorFlow 2.20.0 and Keras 3.11.2. Some notebooks select a
+local runtime explicitly, put setup in a later cell, or assume an existing
+checkout. Check the first cells before using **Run all**. The
+[notebook guide](files/notebooks/README.md#shared-notebook-initialization)
+includes the startup command for these cases.
 
-Maintained notebooks use a small loader for the shared
-[files/notebooks/init.py](files/notebooks/init.py), which owns checkout discovery,
-import paths and runtime preparation. Its `notebook_setup_source()` function
-provides the canonical first-cell text for notebook generators. Existing first
-cells still load this initializer and call `prepare_notebook()` with their
-selected runtime settings. It reuses local source or downloads missing source
-using the canonical GitHub name,
-`Continual-Learning-with-Diffusion-Vision-Transformers`. See the
-[initializer guide](files/notebooks/README.md#shared-notebook-initialization) for details.
-
-Kaggle is also detected automatically: import a notebook, enable Internet and
-select a GPU, then Run all. Missing source is downloaded under `/kaggle/working`.
-Binder has a CPU build configuration for small checks. For other compatible
-hosted Jupyter services, set `RUNTIME = "hosted"` and select `CUDA` in the first cell.
-
-See the [initializer guide](files/notebooks/README.md#shared-notebook-initialization) for
-provider setup and the [notebook guide](files/notebooks/README.md) for examples.
+The shared loader obtains its canonical text from `notebook_setup_source()`
+in [files/notebooks/init.py](files/notebooks/init.py). With `RUNTIME = "auto"`
+it recognizes Colab, Kaggle, and Binder. On Kaggle enable Internet if the
+checkout or dependencies must be downloaded. Binder provides a CPU environment
+for small checks. Other supported hosted interpreters can select
+`RUNTIME = "hosted"` and the appropriate `CUDA` option in the shared cell.
 
 ### Local environment
 
@@ -439,31 +441,39 @@ from diffusion import DiffusionModel, DiffusionTransformer
 network = DiffusionTransformer(
     num_classes=10, 
     use_cfg=True, 
-    timesteps=1_000, 
-    image_size=28, 
+    timesteps=16, 
+    image_size=8, 
     channels=1, 
     patch_size=2, 
-    dim=64, 
-    depth=4 
+    dim=16, 
+    depth=1
 )
 model = DiffusionModel(
     network=network, 
     scheduler_name="clipped_cosine", 
-    test_steps=50, 
-    test_cfg_scale=4.0 
+    test_steps=4, 
+    test_cfg_scale=4.0
 )
 model.compile(
     optimizer=tf.keras.optimizers.Adam(1e-3), 
     loss="mse"
 )
 
-# Dataset elements: float images [B, 28, 28, 1] scaled to [-1, 1],
-# paired with zero-based integer class IDs [B].
-# model.fit(dataset, epochs=20)
+# The default wrapper scales raw [0, 255] pixels to [-1, 1] internally.
+pixels = tf.reshape(tf.linspace(0., 255., 4 * 8 * 8), (4, 8, 8, 1))
+class_ids = tf.constant([0, 1, 2, 0], dtype=tf.int32)
+dataset = tf.data.Dataset.from_tensor_slices((pixels, class_ids)).batch(4)
+history = model.fit(dataset, epochs=1, verbose=0)
 
 # With CFG, sampling IDs are already shifted: 0 is null and 1..10 are classes.
-samples = model.sample(labels=[1, 2, 3], steps=50, scale=4.0)
+samples = model.sample(labels=[1, 2, 3], steps=4, scale=4.0)
 ```
+
+`history.history["noise_loss"]` contains one value per epoch. `samples`
+has shape `[3, 8, 8, 1]` and floating-point values clipped to
+`[0, 255]` with the default preprocessing. The three rows request training
+classes 0, 1 and 2, respectively. Training on one synthetic batch exercises
+the interface and produces no meaningful image-quality measurement.
 
 `DiTClassifier` or `UNetClassifier` plus `DiffusionClassifier` adds a
 classifier branch and joint classification loss. `DiffusionClassifierV2`
@@ -767,20 +777,27 @@ class-conditioning inputs.
    modulated outputs of the current encoder. Optional state invariance compares
    with the preceding frozen model.
 
-The shared YAML API exposes `semantic_consolidation.enabled` (default `false`)
-and `method` (default `hybrid`). Enabled `hybrid` adds a current-real-image TMCL
-session after each ordinary continual task, preserving its configured replay and
-distillation. `hybrid_v2` combines joint training and view invariance on task
-one, then runs acquisition and consolidation. Later tasks run acquisition and
-consolidation with optional joint supervision. Both hybrid schedules support
-a growing head with `model.kwargs.num_classes: null` and save ordinary and
-semantic state together at completed task boundaries.
+Enable TMCL with `training.task: continual` and `semantic_consolidation.enabled: true`
+(default `false`). Use raw, unpadded MNIST, CIFAR-10 or CIFAR-100 images with
+sparse integer labels, a compatible DiT classifier, float32 and CFG. The
+wrapper scales pixels once using `standardize` or `min-max`. Set an experiment
+seed. The hybrid schedules also require `continually_learn.use_generative_model_classifier: true`.
 
-`standalone` runs only TMCL representation phases and separate frozen linear/kNN
-readouts. Its probes use all scheduled-class training labels, including future
-classes; they are distinct from hybrid's native classifier evaluation. The YAML
-path supports compatible CIFAR-10/100 RGB DiT CLF V1/V2 models with float32, CFG
-and raw weights without EMA. Recovery is at completed task/session boundaries.
+| `semantic_consolidation.method` | First task | Later tasks | Evaluation |
+|---|---|---|---|
+| `hybrid` (default) | Ordinary joint fit, then TMCL pretraining, acquisition and consolidation | Ordinary joint fit, acquisition and consolidation | Native classifier on seen classes |
+| `hybrid_v2` | Joint fit with an optional view-invariance loss, then acquisition and consolidation | Acquisition and consolidation. A positive `consolidation_joint_loss_weight` adds the primary denoising and classifier objectives during consolidation | Native classifier on seen classes |
+| `standalone` | TMCL pretraining, acquisition and consolidation | Acquisition and consolidation | A separate frozen-feature linear or kNN readout uses all scheduled classes, including future-class training labels |
+
+Use `model.kwargs.num_classes: null` for a growing native head. The
+representation can use raw or EMA weights. Selecting EMA requires an EMA
+branch. Consolidation uses current-task images by default and can include
+generated images from earlier classes. The standalone YAML replay loader
+requires a compatible pretrained RGB generator. MNIST supports generated
+semantic replay through the hybrid methods. The standalone YAML path also
+requires `settings.early_stopping_patience: 0`. See the
+[training schedules](semantic_consolidation/README.md#continual-dit-clf-schedules)
+and [validation rules](semantic_consolidation/README.md#semantic-validation-and-early-stopping).
 
 This is a DiT/TensorFlow adaptation; hybrid is an additional experiment method.
 Passing implementation tests does not establish reproduction of the paper's
@@ -790,7 +807,7 @@ ConViT benchmarks or improved retention. See the
 
 ## Directory guide
 
-Project artifacts live under `files/`: `configs/`, `data/`, `gifs/`, `models/`,
+Project artifacts live under `files/`: `configs/`, `data/`, `models/`,
 `notebooks/`, `others/`, `results/`, and `thesis/`. Run command examples from the repository
 root. Notebook examples live in `files/notebooks/`. Source
 directories such as `diffusion/models/` and `semantic_consolidation/`
@@ -803,7 +820,6 @@ remain separate.
   callbacks.
 - [`files/configs/`](files/configs/README.md): YAML configuration examples and schema use.
 - [`files/data/`](files/data/README.md): pre-extracted CIFAR feature arrays.
-- [`files/gifs/`](files/gifs/): saved animations.
 - [`files/models/`](files/models/README.md): checkpoints and legacy model artifacts; this
   is not the `diffusion.models` source package.
 - [`files/notebooks/`](files/notebooks/README.md): exploratory and archived experiments.
@@ -893,11 +909,8 @@ adaptations are documented in the [semantic consolidation guide](semantic_consol
 
 ### 🗂️ Production module index
 
-The following inventory covers maintained Python sources outside test directories.
-Each linked module provides class/function-level contracts, including private
-helpers. Package initializers describe lazy exports and serialization registration.
-The role text is taken from the module's own documentation, keeping this index
-consistent with the actual source rather than inventing a second API.
+Use this index to find the module that owns a public setting, computation, or
+saved artifact. Its docstrings give the calling conventions and tensor shapes.
 
 | Module | Responsibility |
 | --- | --- |
@@ -908,18 +921,27 @@ consistent with the actual source rather than inventing a second API.
 | [common/argument_saver.py](common/argument_saver.py) | Keras serialization mixins that retain constructor arguments. |
 | [common/callbacks/decoder_accuracy.py](common/callbacks/decoder_accuracy.py) | Epoch callback for measuring the class fidelity of VAE generations. |
 | [common/callbacks/lr_logger.py](common/callbacks/lr_logger.py) | Record an optimizer's effective learning rate in Keras epoch logs. |
+| [common/callbacks/nonfinite_loss.py](common/callbacks/nonfinite_loss.py) | Stop a fit when a monitored loss becomes nonfinite and retain evidence of the failure. |
 | [common/callbacks/plateau_lr.py](common/callbacks/plateau_lr.py) | Plateau controls for mutable rates and a monotonically advancing cosine clock. |
 | [common/config.py](common/config.py) | Typed experiment configuration, schedule resolution, and safe YAML persistence. |
 | [common/continual_reporting.py](common/continual_reporting.py) | Compute continual metrics and export learner details as CSV and TensorBoard. |
 | [common/current_task_teacher.py](common/current_task_teacher.py) | Construct independent native teachers for one continual task's new classes. |
 | [common/dataloader.py](common/dataloader.py) | MNIST/CIFAR loading, preprocessing, limiting, and TensorFlow dataset helpers. |
 | [common/experiment.py](common/experiment.py) | Define reproducible paired-stream experiments and analyze final run outcomes. |
+| [common/file_lock.py](common/file_lock.py) | Coordinate processes that need exclusive access to a shared local file or dataset. |
 | [common/gradients.py](common/gradients.py) | Apply policy-aware gradients in custom TensorFlow training steps. |
 | [common/keras_compat.py](common/keras_compat.py) | Small Keras 3 bridges shared by project models and diagnostics. |
 | [common/keras_registry.py](common/keras_registry.py) | Register lazy and canonical Keras custom objects for project deserialization. |
 | [common/learner.py](common/learner.py) | Class-incremental experiment orchestration for configuration-driven and direct training. |
 | [common/masked_loss.py](common/masked_loss.py) | Serializable MAE/MSE losses for comparing predictions with target prefixes. |
 | [common/mechanistic.py](common/mechanistic.py) | Mechanistic and replay-quality measurements for continual experiments. |
+| [common/metrics/__init__.py](common/metrics/__init__.py) | Public metrics for comparing generated data with real data or requested labels. |
+| [common/metrics/_features.py](common/metrics/_features.py) | Validate embedding matrices and buffer real and generated features for distribution metrics. |
+| [common/metrics/conditional_label_consistency.py](common/metrics/conditional_label_consistency.py) | Measure how often an independent classifier predicts a generated sample's requested label. |
+| [common/metrics/fid.py](common/metrics/fid.py) | Estimate Fréchet distance from the means and covariances of two embedding populations. |
+| [common/metrics/generative_precision_recall.py](common/metrics/generative_precision_recall.py) | Estimate fidelity and coverage using nearest-neighbor distances in embedding space. |
+| [common/metrics/kid.py](common/metrics/kid.py) | Estimate Kernel Inception Distance from real and generated embedding batches. |
+| [common/metrics/tstr.py](common/metrics/tstr.py) | Train a fresh classifier on generated examples and score it on held-out real data. |
 | [common/model_builder.py](common/model_builder.py) | Construct, compile, initialize, and copy the project's model families. |
 | [common/random.py](common/random.py) | Checkpointed random streams for TensorFlow graphs and XLA compilation. |
 | [common/recovery.py](common/recovery.py) | Atomic task-boundary recovery primitives for continual experiments. |
@@ -928,10 +950,12 @@ consistent with the actual source rather than inventing a second API.
 | [common/replay_preview.py](common/replay_preview.py) | Display generated replay without changing training pools or random streams. |
 | [common/result_directory.py](common/result_directory.py) | Reserve independent new-run result directories with atomic collision handling. |
 | [common/runtime.py](common/runtime.py) | Process-wide reproducibility and numeric-policy setup for experiments. |
+| [common/specialist_teacher_artifacts.py](common/specialist_teacher_artifacts.py) | Validate a saved specialist teacher's configuration, class mapping, and artifact identity before reuse. |
 | [common/study_artifacts.py](common/study_artifacts.py) | Source and completed-run integrity shared by the ordinary research studies. |
 | [common/tensor_inventory.py](common/tensor_inventory.py) | Count shared live tensor payloads without importing an experimental route. |
 | [common/test.py](common/test.py) | Discover and run maintained test directories, audit registered classes, and enforce Python source contracts. |
 | [common/trainer.py](common/trainer.py) | Orchestrate Config/direct-mode dataset loading, training, and reporting. |
+| [common/training_errors.py](common/training_errors.py) | Carry partial training evidence when a fit is stopped. |
 | [common/utils.py](common/utils.py) | Initialize notebook paths, plot outputs, extract features, and persist samples. |
 | [common/validation.py](common/validation.py) | Provide optimization-invariant assertion semantics for project invariants. |
 | [diffusion/__init__.py](diffusion/__init__.py) | Lazy public API for diffusion networks, wrappers, layers, and schedules. |
@@ -971,14 +995,17 @@ consistent with the actual source rather than inventing a second API.
 | [diffusion/models/transformer/diffusion_transformer.py](diffusion/models/transformer/diffusion_transformer.py) | Configurable diffusion-transformer noise-prediction network. |
 | [diffusion/models/wrapper/__init__.py](diffusion/models/wrapper/__init__.py) | Share wrapper selectors and topology-aware copying for diffusion networks. |
 | [diffusion/models/wrapper/diffusion_classifier.py](diffusion/models/wrapper/diffusion_classifier.py) | Joint diffusion-and-classification training wrapper. |
-| [diffusion/models/wrapper/diffusion_classifier_v2.py](diffusion/models/wrapper/diffusion_classifier_v2.py) | Separate generator and discriminator optimization for diffusion classifiers. |
+| [diffusion/models/wrapper/diffusion_classifier_v2.py](diffusion/models/wrapper/diffusion_classifier_v2.py) | Run generator and classifier updates separately or optimize them jointly. |
 | [diffusion/models/wrapper/diffusion_model.py](diffusion/models/wrapper/diffusion_model.py) | Training, evaluation, EMA, noising, and sampling for raw diffusion networks. |
+| [diffusion/models/wrapper/teacher_rebuild.py](diffusion/models/wrapper/teacher_rebuild.py) | Rebuild a teacher while preserving deliberately frozen layers. |
 | [diffusion/schedulers.py](diffusion/schedulers.py) | Diffusion noise schedules. |
 | [files/notebooks/init.py](files/notebooks/init.py) | Canonical first-cell source, checkout/path setup, and runtime verification/preparation before scientific imports. |
 | [semantic_consolidation/__init__.py](semantic_consolidation/__init__.py) | Public TMCL settings and lazy native trainer import. |
 | [semantic_consolidation/augmentation.py](semantic_consolidation/augmentation.py) | Stateless TensorFlow image augmentation from TMCL, Appendix A. |
 | [semantic_consolidation/experiment.py](semantic_consolidation/experiment.py) | Standalone single-config execution and post-task hybrid state/checkpoint ownership. |
-| [semantic_consolidation/experiment_config.py](semantic_consolidation/experiment_config.py) | Typed enablement, hybrid/standalone method, labelled subset and readout settings. |
+| [semantic_consolidation/experiment_config.py](semantic_consolidation/experiment_config.py) | Select the training method, labelled subset, replay policy, validation, and readout. |
+| [semantic_consolidation/generative_replay.py](semantic_consolidation/generative_replay.py) | Validate and load a pretrained generator for standalone consolidation replay. |
+| [semantic_consolidation/joint_pretraining.py](semantic_consolidation/joint_pretraining.py) | Add the first task's multiview semantic loss to ordinary joint training in `hybrid_v2`. |
 | [semantic_consolidation/objectives.py](semantic_consolidation/objectives.py) | OPL, multiview Barlow and optional state-invariance objectives. |
 | [semantic_consolidation/tmcl.py](semantic_consolidation/tmcl.py) | TMCL session orchestration and completed-session recovery. |
 | [semantic_consolidation/tmcl_adapter.py](semantic_consolidation/tmcl_adapter.py) | Native DiT block features and internal class-specific modulation banks. |
@@ -987,6 +1014,8 @@ consistent with the actual source rather than inventing a second API.
 | [semantic_consolidation/tmcl_optimizers.py](semantic_consolidation/tmcl_optimizers.py) | Native AdamW bias correction/epsilon and SGD momentum matching the declared TMCL updates. |
 | [semantic_consolidation/tmcl_phases.py](semantic_consolidation/tmcl_phases.py) | Phase-specific objectives, heads, parameter selection and optimization loops. |
 | [semantic_consolidation/tmcl_state.py](semantic_consolidation/tmcl_state.py) | Authenticate trainer identity and serialize numerical state at session boundaries. |
+| [semantic_consolidation/validation.py](semantic_consolidation/validation.py) | Measure semantic-phase validation accuracy and denoising loss and select a trained epoch. |
+| [semantic_consolidation/weight_source.py](semantic_consolidation/weight_source.py) | Select the raw or EMA network for native semantic losses and noise measurements. |
 
 ### 🧪 Tests, notebooks, configuration and stored data
 
@@ -999,7 +1028,7 @@ consistent with the actual source rather than inventing a second API.
 | [diffusion/tests](diffusion/tests) | Separate model, layer, callback, metric and scheduler suites, also registered in common/test.py. |
 | [common/test.py](common/test.py) | Source contracts, registered-class coverage/embedded checks, and discovery of every maintained tests directory in separate processes. |
 | [notebooks](files/notebooks/README.md) | Shared initialization and example research workflows. |
-| [files/configs](files/configs/README.md) | YAML configurations consumed by common.config, including generation, continual learning, TMCL and hybrid recipes. |
+| [files/configs](files/configs/README.md) | Runnable CIFAR-10 classifier example, YAML schema, and configuration options for other training modes. |
 | [files/data](files/data/README.md), [files/models](files/models/README.md), [files/results](files/results/README.md) | Data, trained state and measured artifacts. |
 | [requirements.txt](requirements.txt), [.devcontainer](.devcontainer/README.md), [Docker commands](#tensorflow-docker-command-guide) | Dependency pins, optional container setup and environment operation. An existing verified notebook container is reused for checks. |
 

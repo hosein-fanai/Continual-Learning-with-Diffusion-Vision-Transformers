@@ -14,32 +14,105 @@ from math import ceil
 
 @dataclass(frozen=True)
 class TMCLSettings:
-    """Representation-only learning; epoch lengths use all current images.
+    """Configure semantic objectives, update budgets and the native DiT parameters they train.
 
-    Zero epochs explicitly skip a phase for bounded checks or ablations.
-    ``mi_weight=0`` selects the matched view-invariance baseline. Images are
-    clean model-coordinate inputs, not diffusion-corrupted inputs. The optional
-    ``consolidation_joint_loss_weight`` adds native primary CE and denoising
-    losses to the same selected-variable update; its default is zero.
-    ``consolidation_train_denoiser_head`` also permits the native prediction
-    head to learn during joint consolidation; it defaults to false.
-    Generated images are an explicit consolidation-only extension. Their rows
-    do not increase epoch lengths. ``backbone_scope="classifier"`` restricts
-    representation updates and modulation sites to native classifier blocks.
-    Optional ``modulation_blocks`` and ``trainable_blocks`` mappings select
-    independent 1-based encoder/classifier stage IDs instead of scope defaults.
-    Modulation sites must lie on the clean feature path. Training selections
-    can also include denoising-only blocks reached by the optional joint loss.
-    Native MNIST uses ``mnist_augmentation="translate"`` (up to two pixels per
-    axis); ``translate_rotate`` additionally allows rotation up to ten degrees.
-    Both digit policies preserve 28x28 grayscale geometry and avoid reflections.
-    A positive ``early_stopping_patience`` opts representation phases into
-    best-state restoration after that many consecutive non-improving checks.
-    Checks run every ``early_stopping_interval`` epochs. The accuracy gain
-    needed to reset patience is ``early_stopping_min_delta``, in fraction units.
-    Denoising loss is recorded separately from classifier checkpoint selection.
-    ``network_name`` selects which native weights receive semantic gradients.
-    The default is raw. Selecting ema requires a separate native EMA network.
+    A semantic epoch uses ceil(current examples / batch size) updates. Images enter the
+    representation objective in clean model coordinates. VI learns invariance across
+    views, MI learns invariance to class modulation, and SI aligns the current
+    representation with a frozen state from the preceding session.
+
+    Args:
+        pretrain_epochs (int): First-session VI-only epochs, default 250. Zero skips
+            this separate phase. The hybrid_v2 joint fit has its own epoch budget.
+        acquisition_epochs (int): Epochs for fitting class modulation vectors on
+            the labelled subset, default 100. Zero skips acquisition.
+        consolidation_epochs (int): Representation-update epochs per session,
+            default 200. Zero skips consolidation.
+        batch_size (int): Rows per semantic batch, default 256. At least two are
+            needed for correlations, and active acquisition requires at least three.
+        learning_rate (float): Peak representation rate at batch size 256, default
+            0.001. The scheduled peak scales by batch_size / 256.
+        acquisition_learning_rate (float): Corresponding peak for modulation
+            updates, default 0.01, with the same batch-size scaling.
+        weight_decay (float): AdamW decay for eligible representation parameters,
+            default 0.0001. Modulation uses its separate depth-dependent decay.
+        gradient_clip_norm (float | None): Global gradient norm limit per update,
+            default 3.0. None disables clipping.
+        modulation_decay_start (float): Gate decay coefficient at the first
+            selected block in a multi-block bank, default 0.4.
+        modulation_decay_end (float): Coefficient at the last block of the depth
+            cosine, default 0.04. A single selected block uses this value.
+        min_learning_rate (float): Representation cosine floor, default 0.000001.
+        acquisition_min_learning_rate (float): Acquisition cosine floor,
+            default 0.00001.
+        warmup_epochs (int): Linear warmup from zero before cosine decay,
+            default 10. Zero disables warmup. An active trajectory must be
+            longer than its warmup.
+        augmentation_views (int): Independently augmented views per example,
+            default 4, minimum 2. Ghosh PNR requires exactly four.
+        mnist_augmentation (str): "translate" moves digits up to two pixels per
+            axis. "translate_rotate" also rotates up to ten degrees. The default
+            is "translate". Both preserve 28-by-28 geometry without flipping digits.
+        projector_hidden (int): Internal VI and MI projector width, default 2048.
+        projector_dim (int): Projected feature width used in correlations, default
+            2048. It can exceed the native feature width.
+        predictor_hidden (int): Hidden width of the MI and optional SI predictors,
+            default 2048. Their output width is projector_dim.
+        vi_weight (float): VI coefficient, default 1.0. Zero requires zero
+            pretraining epochs and disables VI-based SI.
+        mi_weight (float): MI consolidation coefficient, default 1.0. Zero also
+            skips acquisition. At least one of VI and MI must be enabled.
+        si_weight (float): Prior-session alignment coefficient, default 0.0
+            (disabled). Active SI requires VI and consolidation epochs.
+        si_method (str): "cassle" aligns with the past representation. "pnr"
+            adds crossed-view repulsion. The default is "cassle".
+        si_objective (str): SI correlation objective, "barlow" (default) or "ghosh".
+        si_redundancy_weight (float): Off-diagonal penalty in the SI correlation
+            objective, default 0.0051.
+        si_barlow_scale (float): Multiplier for the SI correlation loss, default 0.1.
+        si_negative_weight (float): Multiplier on PNR's crossed-view cosine
+            penalty, default 1.0.
+        barlow_scale (float): Overall scale of the main VI/MI correlation loss,
+            default 0.1.
+        redundancy_weight (float): Relative weight of its off-diagonal penalty,
+            default 0.005.
+        modulation_init_std (float): Standard deviation used when initializing
+            a class's modulation parameters, default 0.02.
+        reset_projectors (bool): Reinitialize projectors and enabled predictors
+            after each session when True (default). False carries their weights forward.
+        consolidation_use_generated_replay (bool): Include supplied images from
+            earlier classes in consolidation, default False. Replay adds no epoch steps.
+        consolidation_joint_loss_weight (float): Multiplier on the wrapper's
+            native classifier and denoising objectives during consolidation,
+            default 0.0. Their relative weights come from the wrapper.
+        consolidation_train_denoiser_head (bool): Also update the native noise
+            prediction head during joint consolidation, default False. Requires
+            all-backbone scope and an active denoising objective.
+        backbone_scope (str): "all" (default) uses eligible native representation
+            blocks. "classifier" restricts semantic updates to classifier blocks.
+        modulation_blocks (dict[str, list[int]] | None): Optional 1-based stage
+            IDs by "encoder" or "classifier". Select only sites reaching the clean
+            feature output. None (default) uses the scope's modulation sites.
+        trainable_blocks (dict[str, list[int]] | None): Independently select
+            blocks whose weights receive semantic gradients, using the same keys
+            and indexing. Denoising-only blocks can receive a joint gradient.
+            None (default) uses the scope's eligible training variables.
+        seed (int): Master seed for reproducible initialization and sampling
+            streams, default 101 for direct construction.
+        network_name (str): Native weight branch receiving semantic gradients,
+            "raw" (direct default) or "ema". Selecting EMA requires an EMA network.
+        early_stopping_patience (int): Consecutive checks without a significant
+            validation accuracy gain before stopping a representation phase.
+            Zero (default) disables best-trained-state restoration.
+        early_stopping_interval (int): Semantic epochs between checks, default 1.
+        early_stopping_min_delta (float): Accuracy gain required to reset
+            patience, default 0.001 in fraction units (0.1 percentage points).
+            Denoising loss is reported independently of this criterion.
+
+    Raises:
+        TypeError: A boolean policy flag or integer seed has the wrong type.
+        ValueError: A count, mode, selection, or combination of objectives is
+            unsupported. The adapter checks actual block availability at runtime.
     """
 
     pretrain_epochs: int = 250
@@ -85,7 +158,11 @@ class TMCLSettings:
     early_stopping_min_delta: float = field(default=.001, kw_only=True)
 
     def __post_init__(self) -> None:
-        """Reject ambiguous counts and unsupported branch combinations."""
+        """Reject ambiguous counts and unsupported branch combinations.
+
+        Invalid counts, modes, block layouts or incompatible objective combinations raise
+        ValueError. Nonboolean policy flags and a noninteger seed raise TypeError.
+        """
 
         # Only native student branches can own semantic gradients.
         if self.network_name not in ("raw", "ema"):
@@ -162,7 +239,17 @@ class TMCLSettings:
             raise TypeError("seed must be an integer.")
 
     def steps_per_epoch(self, current_examples: int) -> int:
-        """Size virtual epochs by all current images, including unlabelled rows."""
+        """Size virtual epochs by all current images, including unlabelled rows.
+
+        Args:
+            current_examples (int): Number of current-cohort rows before adding replay.
+
+        Returns:
+            int: The row count divided by batch_size and rounded up.
+
+        Raises:
+            ValueError: The supplied count is not a Python integer of at least two.
+        """
 
         # Empty or fractional cohorts cannot define the paper's virtual epoch.
         if type(current_examples) is not int or current_examples < 2:
@@ -170,7 +257,23 @@ class TMCLSettings:
         return ceil(current_examples / self.batch_size)
 
     def budgets(self, current_examples: int, first_session: bool) -> dict[str, int]:
-        """Return exact update budgets without using the sparse labelled count."""
+        """Return planned pretrain, acquisition and consolidation optimizer updates.
+
+        Each enabled budget multiplies its epoch count by ceil(current_examples
+        / batch_size). Only the first session can pretrain. A zero MI weight
+        disables acquisition. Early stopping can shorten a representation fit.
+
+        Args:
+            current_examples (int): Number of current-cohort rows, including unlabelled rows.
+            first_session (bool): True includes the first-session pretraining budget.
+
+        Returns:
+            dict[str, int]: Maximum updates under "pretrain", "acquisition" and
+            "consolidation". Skipped phases have a count of zero.
+
+        Raises:
+            ValueError: The current cohort does not satisfy steps_per_epoch.
+        """
 
         steps = self.steps_per_epoch(current_examples)
         return {

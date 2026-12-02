@@ -17,13 +17,19 @@ from semantic_consolidation.experiment_config import TMCLExperimentConfig
 
 
 def _options(value: TMCLExperimentConfig | Mapping[str, object]) -> TMCLExperimentConfig:
-    """Normalize the public experiment section at its owning boundary."""
+    """Normalize the public experiment section at its owning boundary.
+
+    The value can be a TMCLExperimentConfig or a mapping of its named fields.
+    """
 
     return TMCLExperimentConfig(**(asdict(value) if isinstance(value, TMCLExperimentConfig) else value))
 
 
 def _model_options(config: object) -> tuple[dict, dict]:
-    """Resolve the same generic-versus-typed precedence as the native factory."""
+    """Resolve the same generic-versus-typed precedence as the native factory.
+
+    Return independent native and wrapper keyword dictionaries resolved from config.model.
+    """
 
     model = config.model
     raw = deepcopy(model.kwargs) if model.kwargs else asdict(model.dit_classifier)
@@ -36,7 +42,11 @@ def _model_options(config: object) -> tuple[dict, dict]:
 
 
 def _native_images(images: np.ndarray, network: object) -> np.ndarray:
-    """Add MNIST's omitted channel axis and check the constructed network geometry."""
+    """Add MNIST's omitted channel axis and check the constructed network geometry.
+
+    The images must match the network's native NHWC geometry. A mismatch after adding the
+    native MNIST channel raises ValueError.
+    """
 
     from semantic_consolidation.augmentation import native_image_shape
 
@@ -53,7 +63,10 @@ def _native_images(images: np.ndarray, network: object) -> np.ndarray:
 
 
 def _validate_semantic_network(network_name: str, use_ema: bool) -> None:
-    """Require EMA tracking when semantic training selects the EMA weights."""
+    """Require EMA tracking when semantic training selects the EMA weights.
+
+    Selecting network_name='ema' with use_ema=False raises ValueError.
+    """
 
     # An untracked EMA has no parameters for semantic training.
     if network_name == "ema" and not use_ema:
@@ -61,11 +74,14 @@ def _validate_semantic_network(network_name: str, use_ema: bool) -> None:
 
 
 def validate_experiment_config(config: object) -> None:
-    """Fail before execution when an enabled TMCL route has incompatible geometry.
+    """Validate a shared Config before starting a semantic continual experiment.
 
-    Ordinary coefficients remain in the configuration when standalone is selected,
-    but that method does not execute replay, denoising, classifier CE or KD fits.
-    Hybrid retains those ordinary objectives and adds a separate TMCL session.
+    If config disables semantic consolidation, return immediately. Enabled runs require
+    raw sparse MNIST or CIFAR data, a compatible float32 DiT classifier with
+    CFG, a seed, and schedules with a decay interval after warmup. Standalone
+    runs use frozen readouts and can opt into pretrained replay and the primary
+    joint loss during consolidation. Hybrid methods use the ordinary learner.
+    Incompatible dataset, model, phase or checkpoint choices raise ValueError.
     """
 
     options = _options(config.semantic_consolidation)
@@ -155,7 +171,12 @@ def validate_experiment_config(config: object) -> None:
 
 
 def _labelled_rows(labels: np.ndarray, classes: list[int], fraction: float, seed: int) -> np.ndarray:
-    """Choose distinct per-class acquisition rows independently of training RNG use."""
+    """Choose distinct per-class acquisition rows independently of training RNG use.
+
+    The labels vector contains current class IDs. For each ID in classes, draw max(2,
+    ceil(fraction * available_rows)) rows without replacement using seed. Insufficient
+    distinct rows raise ValueError.
+    """
 
     from common.runtime import derive_seed
 
@@ -183,7 +204,17 @@ class HybridTMCL:
     def __init__(self, wrapper: object, task_groups: list[list[int]], 
                  config: TMCLExperimentConfig | Mapping[str, object], 
                  dataset_seed: int | None = None, seed: int = 0) -> None:
-        """Bind the schedule and independently owned semantic optimizers."""
+        """Bind the schedule and independently owned semantic optimizers.
+
+        The wrapper owns the built native classifier. task_groups gives the complete
+        ordered schedule. config must enable hybrid or hybrid_v2. For direct calls the
+        default seed is 0. An explicit config.settings seed controls semantic training.
+        For labelled-row selection, config.dataset_seed takes precedence over the
+        dataset_seed argument. When both are None, selection uses seed.
+
+        ValueError identifies a disabled/incompatible method, unsupported preprocessing
+        or precision, an incompatible vocabulary, or singleton tasks with active acquisition.
+        """
 
         from semantic_consolidation.tmcl import TMCLTrainer
 
@@ -222,7 +253,13 @@ class HybridTMCL:
 
     def _replay_payload(self, images: np.ndarray, labels: np.ndarray, generation: dict, 
                         target_task_index: int) -> dict:
-        """Authenticate raw generated rows and their causal source for one later task."""
+        """Authenticate raw generated rows and their causal source for one later task.
+
+        Validate raw images and integer labels against the classes learned before
+        target_task_index. The generation dictionary identifies its producing task and
+        phase. A broken alignment, out-of-schedule label or incompatible source raises
+        ValueError.
+        """
 
         images = _native_images(images, self.network)
         labels = np.asarray(labels)
@@ -246,7 +283,12 @@ class HybridTMCL:
         return {"images": images.copy(), "labels": labels.copy(), "generation": evidence}
 
     def set_pending_replay(self, images: np.ndarray, labels: np.ndarray, generation: dict) -> None:
-        """Retain post-consolidation samples for the next task's semantic phase only."""
+        """Retain post-consolidation samples for the next task's semantic phase only.
+
+        Supply raw images, aligned old-class labels and their generation metadata.
+        RuntimeError signals a missing completed nonfinal boundary, a second pending pool
+        or an incompatible timing policy.
+        """
 
         next_task = len(self.trainer.records)
         # Only a completed nonfinal consolidation may publish the next task's pool.
@@ -263,7 +305,30 @@ class HybridTMCL:
                     generated_labels: np.ndarray | None = None, generation: dict | None = None, 
                     joint_images: np.ndarray | None = None, joint_labels: np.ndarray | None = None, 
                     verbose: int | str = 0) -> dict:
-        """Run current-label acquisition and optionally replay-augmented consolidation."""
+        """Run the semantic phases for the next zero-based task and return its record.
+
+        task_index starts at zero and advances once per completed session. current_images
+        holds N real new-class rows in native NHWC geometry. MNIST also accepts [N,28,28].
+        current_labels is an integer vector of length N containing exactly this task's
+        classes. With the default preprocessed=False, the wrapper transforms raw pixels
+        once. Set it to True for current and joint images already in model coordinates.
+        The semantic trainer receives float32 images.
+
+        Leave generated_images, generated_labels and generation at None for a task with
+        no incoming replay or when using the saved after_consolidation pool. With active
+        after_joint_training replay on a later task, pass fresh raw-pixel images, one
+        old-class ID per image and the source metadata. The generation dictionary records
+        timing, source_task_index, target_task_index and source_network_sha256. Fresh
+        generated images always go through wrapper preprocessing.
+
+        By default joint_images and joint_labels are None. Supply both when a nonzero
+        joint loss runs in consolidation. Start with the entire current image cohort in
+        its original order, then append any supervised replay. Labels span the same rows.
+        The returned record adds labelled-row indices, generation timing and replay
+        provenance to the trainer's phase measurements. The default verbose=0 is quiet.
+        ValueError identifies a repeated task, inconsistent labels or incompatible
+        replay or joint inputs.
+        """
 
         # The post-task hook may neither skip nor repeat a semantic session.
         if task_index != len(self.trainer.records) or self._pending_state is not None:
@@ -316,7 +381,11 @@ class HybridTMCL:
         return record
 
     def checkpoint_state(self) -> dict:
-        """Describe completed semantic state for the common atomic checkpoint."""
+        """Describe completed semantic state for the common atomic checkpoint.
+
+        RuntimeError indicates an incomplete session, missing or unexpected pending
+        replay, or a head vocabulary inconsistent with the completed task.
+        """
 
         trainer = self.trainer
         # A failed partial semantic session is not a completed ordinary-plus-TMCL task.
@@ -352,7 +421,12 @@ class HybridTMCL:
                 if key not in ("network", "other_network") and value is not None}
 
     def prepare_restore(self, state: dict) -> None:
-        """Validate identity and allocate semantic tensors before common restoration."""
+        """Validate identity and allocate semantic tensors before common restoration.
+
+        The state dictionary comes from checkpoint_state. RuntimeError rejects a helper
+        with live history. ValueError identifies inconsistent settings, class mapping,
+        retained gates, target or pending replay identity.
+        """
 
         from semantic_consolidation.tmcl_phases import build_tmcl_heads
 
@@ -412,7 +486,11 @@ class HybridTMCL:
         self._pending_state = deepcopy(state)
 
     def finish_restore(self, state: dict) -> None:
-        """Commit Python session history only after the common tensor restore succeeds."""
+        """Commit Python session history only after the common tensor restore succeeds.
+
+        The state must be the same payload passed to prepare_restore. ValueError indicates
+        that preparation is absent or the payload changed.
+        """
 
         from common.recovery import fingerprint_state
 
@@ -427,7 +505,10 @@ class HybridTMCL:
 
 
 def _array_identity(value: np.ndarray) -> dict:
-    """Authenticate exact input bytes without embedding datasets in JSON."""
+    """Authenticate exact input bytes without embedding datasets in JSON.
+
+    Record the shape, dtype and SHA-256 digest of the array value.
+    """
 
     array = np.asarray(value)
     return {"shape": list(array.shape), "dtype": str(array.dtype), 
@@ -435,7 +516,11 @@ def _array_identity(value: np.ndarray) -> dict:
 
 
 def _runtime_identity(config: object, task_count: int) -> dict:
-    """Bind effective runtime and every probe seed independently of model/phase seeds."""
+    """Bind effective runtime and every probe seed independently of model/phase seeds.
+
+    Use config's runtime settings and task_count to describe reproducible per-task readout
+    seeds.
+    """
 
     from common.runtime import derive_seed, effective_seed
 
@@ -447,7 +532,18 @@ def _runtime_identity(config: object, task_count: int) -> dict:
 
 
 def run_experiment(config: object) -> dict[str, object]:
-    """Run standalone TMCL, optional pretrained replay and frozen boundary readouts."""
+    """Train or resume the enabled standalone Config and evaluate every task boundary.
+
+    Development scores the configured validation split. Final evaluation uses
+    the official test split. Each frozen probe uses training labels across the
+    declared vocabulary. The result includes ``results_path``, session history
+    and ``evaluations["tmcl"]`` with the sessions-by-tasks accuracy matrix,
+    seen-task averages, checkpoints and split metadata in ``tmcl_results.json``.
+
+    ValueError identifies an incompatible config, split, vocabulary, artifact, replay
+    budget or incomplete boundary sequence. FileExistsError indicates that a new
+    experiment requested a nonempty checkpoint directory.
+    """
 
     from common.config import Config, OptimizerConfig, resolve_continual_schedule, save_config
     from common.dataloader import get_dataset_spec, load_cifar10, load_cifar100, load_mnist
@@ -503,7 +599,11 @@ def run_experiment(config: object) -> dict[str, object]:
         eval_x = np.asarray(eval_x)[..., None]
 
     def select(images: np.ndarray, labels: np.ndarray, cap: int | None, stream: str) -> tuple[np.ndarray, np.ndarray]:
-        """Select scheduled classes, preserve sparse IDs and cap rows reproducibly."""
+        """Select scheduled classes, preserve sparse IDs and cap rows reproducibly.
+
+        Subset aligned images and labels using cap as the maximum row count. The stream
+        name separates reproducible training and evaluation draws.
+        """
 
         ids = np.asarray(labels).reshape(-1)
         rows = np.isin(ids, class_order)

@@ -26,7 +26,17 @@ class LayerModulationBank(tf.Module):
 
     def __init__(self, sites: list[dict[str, object]], init_std: float = 0.02, 
                  seed: int = 0) -> None:
-        """Declare structural gate slices and deterministic per-class initialization."""
+        """Declare the ordered projection coordinates shared by all class gates.
+
+        ``sites`` is a list of descriptors with a site key and a ``shape``
+        of trailing projection dimensions. The bank starts empty. For each
+        class added later, it allocates separate float32 gain and bias vectors
+        of length ``sum(prod(site["shape"]) for site in sites)``.
+        ``init_std`` is the nonnegative standard deviation of independent
+        zero-mean normal draws, default 0.02. Zero starts every gate at the
+        identity. The integer ``seed`` (default 0) derives a stream per class
+        so insertion order does not change initial values.
+        """
 
         super().__init__(name="tmcl_modulation_bank")
         self.sites = deepcopy(sites)
@@ -42,7 +52,11 @@ class LayerModulationBank(tf.Module):
         return sorted(self.vectors)
 
     def add(self, class_ids: list[int]) -> None:
-        """Add absent classes without replacing or changing any retained variable."""
+        """Add absent classes without replacing or changing any retained variable.
+
+        class_ids must contain nonnegative Python integers. Other ID types or negative IDs
+        raise ValueError.
+        """
 
         # Exact integer identifiers are part of persistent bank identity.
         if any(type(value) is not int or value < 0 for value in class_ids):
@@ -62,13 +76,28 @@ class LayerModulationBank(tf.Module):
             self.vectors[class_id] = tuple(pair)
 
     def variables_for(self, class_ids: list[int] | None = None) -> list[tf.Variable]:
-        """Select complete independent class variables for a phase optimizer."""
+        """Select complete independent class variables for a phase optimizer.
+
+        ``class_ids=None`` (default) visits all retained classes in sorted order.
+        Otherwise supply stored class IDs in the required optimizer order.
+        The flat output contains each class's trainable float32 gain vector
+        followed by its bias vector. An absent class raises KeyError.
+        """
 
         selected = self.classes if class_ids is None else class_ids
         return [value for class_id in selected for value in self.vectors[class_id]]
 
     def apply(self, outputs: tf.Tensor, site_index: int, class_ids: tf.Tensor) -> tf.Tensor:
-        """Apply per-row class gates across tokens and all projection feature axes."""
+        """Apply per-row class gates across tokens and all projection feature axes.
+
+        ``outputs`` has shape ``[B, ..., *site_shape]``. The zero-based
+        ``site_index`` selects that projection's coordinates and integer
+        ``class_ids`` has shape ``[B]``, with one retained ID per row.
+        Gain and bias broadcast over intermediate axes, including tokens.
+        Return ``outputs * (1 + gain) + bias`` with the shape and dtype of
+        ``outputs``. ValueError indicates noninteger IDs or an empty bank.
+        TensorFlow assertions enforce row, ID and feature alignment.
+        """
 
         ids = tf.convert_to_tensor(class_ids)
         # Fractional or silently rounded identifiers could select the wrong memory.
@@ -95,7 +124,11 @@ class LayerModulationBank(tf.Module):
         return outputs * (1. + selected[0]) + selected[1]
 
     def snapshot(self) -> dict[str, object]:
-        """Copy the structural identity and numeric bank values for exact recovery."""
+        """Copy the ordered sites, initialization settings and sorted class IDs.
+
+        The ``gain`` and ``bias`` lists each contain one independent float32
+        NumPy array of shape ``[dimension]`` per class, in the recorded order.
+        """
 
         return {"sites": deepcopy(self.sites), "seed": self.seed, 
                 "init_std": self.init_std, "classes": self.classes, 
@@ -103,7 +136,14 @@ class LayerModulationBank(tf.Module):
                 "bias": [self.vectors[key][1].numpy().copy() for key in self.classes]}
 
     def restore(self, state: dict[str, object]) -> None:
-        """Restore matching class/layout state after validating the entire payload."""
+        """Restore matching class/layout state after validating the entire payload.
+
+        ``state`` must preserve the ordered sites, seed and initialization
+        standard deviation. Its sorted, unique class list must include every
+        currently retained ID and may also introduce new classes. Each gain
+        and bias array must be finite float32 with shape ``[dimension]``.
+        Incompatible layout or values raise ValueError before assignment.
+        """
 
         # Existing banks may not lose classes or reinterpret an old feature coordinate.
         if (state.get("sites") != self.sites or state.get("seed") != self.seed
@@ -129,23 +169,49 @@ class LayerModulationBank(tf.Module):
 class TMCLDiTAdapter:
     """Expose clean native features with all-block or classifier-block modulations.
 
-Images are already in wrapper model coordinates. The feature endpoint is the
-native classifier token pool, before its hidden projection and class output.
-No class label is supplied to the diffusion condition: zero is the native CFG
-null ID. Only the separate modulation bank consumes selected class IDs.
-Explicit block maps use encoder/classifier branches and one-based native stage
-indices. Modulations use the clean feature path; training may select any native
-transformer, including denoising-only encoder stages. A restricted training
-selection leaves the remaining native forward in inference mode without
-changing trainability flags.
-"""
+    Supply clean, float32 NHWC images in wrapper model coordinates. The feature
+    endpoint is the native classifier token pool before its hidden projection
+    and class output. The diffusion condition uses the CFG null ID, zero. A
+    selected class ID addresses the separate modulation bank.
+
+    Explicit block maps use encoder/classifier branches and one-based native
+    stage indices. Modulations act on the clean feature path. Training can
+    also select denoising-only encoder stages. For a restricted training
+    selection the other blocks run in inference mode.
+    """
 
     def __init__(self, wrapper: object, modulation_init_std: float = 0.02, 
                  backbone_scope: str = "all", 
                  modulation_blocks: dict[str, list[int]] | None = None, 
                  trainable_blocks: dict[str, list[int]] | None = None, 
                  network_name: str = "raw", seed: int = 0) -> None:
-        """Inspect an already built native DiT and preserve its weight ownership."""
+        """Inspect an already built native DiT and preserve its weight ownership.
+
+        Args:
+            wrapper: Owner of a built, float32 native DiTClassifier with CFG
+                enabled and no variational reshapers.
+            modulation_init_std: Standard deviation of initial per-class gain
+                and bias vectors, default 0.02. Zero starts with identity gates.
+            backbone_scope: ``"all"`` (default) admits encoder and classifier
+                blocks. ``"classifier"`` limits ownership to classifier blocks.
+            modulation_blocks: Optional map of ``"encoder"`` and/or
+                ``"classifier"`` to lists of distinct, one-based transformer
+                stage IDs on the clean classifier path. None (default) selects
+                eligible path blocks in scope. An explicit empty map selects no gates.
+            trainable_blocks: Optional map in the same format, selecting
+                parameter owners independently of gate placement. Encoder
+                stages outside the clean feature path can be selected in all
+                scope. None (default) uses the scope's normal ownership. An
+                explicit map restricts training to the specified block variables.
+            network_name: ``"raw"`` (default) selects ``wrapper.network``.
+                ``"ema"`` requires an existing ``wrapper.ema_network``.
+            seed: Integer seed for class-specific gate initialization, default 0.
+
+        Raises:
+            TypeError: The selected branch is not the native DiTClassifier type.
+            ValueError: The branch is unavailable, the geometry is unsupported,
+                or the block selection violates its scope or eligible path.
+        """
 
         # Scope selects structural owners, not arbitrary variable-name prefixes.
         if backbone_scope not in ("all", "classifier"):
@@ -266,7 +332,12 @@ changing trainability flags.
 
     def _select_blocks(self, selection: dict[str, list[int]] | None, option: str
                        ) -> tuple[list[VisionTransformerBlock], dict[str, list[int]]]:
-        """Resolve modulation sites on the feature path or training owners on the full network."""
+        """Resolve modulation sites on the feature path or training owners on the full network.
+
+        selection maps branch names to one-based stage IDs. option selects the modulation
+        or training domain. Return blocks in native order and their canonical mapping.
+        Duplicate, inactive, unknown or out-of-scope stages raise ValueError.
+        """
 
         # Noise-only stages are valid training owners but cannot provide feature-path modulations.
         blocks = self._all_blocks if option == "trainable_blocks" else self._blocks
@@ -306,7 +377,12 @@ changing trainability flags.
         return self.wrapper.network if self.network_name == "raw" else self.wrapper.ema_network
 
     def rebind_after_growth(self) -> tuple[TMCLDiTAdapter, dict[int, tf.Variable]]:
-        """Bind native hooks to a grown vocabulary and match the original parameter owners."""
+        """Bind native hooks to a grown vocabulary and match the original parameter owners.
+
+        Return the replacement adapter and a mapping from replacement variable IDs to
+        source variables. ValueError identifies growth that changes the architecture or
+        gate layout.
+        """
 
         updated = self.current_network()
         old_config = self.network.get_config()
@@ -345,15 +421,21 @@ changing trainability flags.
 
     @property
     def frozen_backbone_variables(self) -> list[tf.Variable]:
-        """Return outside-block variables for a restricted selection, or none for broad training."""
+        """Return variables outside the selected blocks, or an empty list for unrestricted training."""
 
         return list(self._frozen_backbone_variables)
 
     def _training_hook(self, original: Callable, training: bool) -> Callable:
-        """Keep selected-block training behavior inside an otherwise inference-only forward."""
+        """Keep selected-block training behavior inside an otherwise inference-only forward.
+
+        Wrap original to override only its training flag.
+        """
 
         def call(inputs: object, **kwargs: object) -> object:
-            """Override only the selected block's mode without changing any layer flags."""
+            """Override only the selected block's mode without changing any layer flags.
+
+            Forward inputs and the remaining kwargs to the bound native block.
+            """
 
             kwargs.pop("training", None)
             return original(inputs, training=training, **kwargs)
@@ -362,10 +444,17 @@ changing trainability flags.
 
     def _hook(self, original: Callable, activation: Callable | None, 
               site_index: int, class_ids: tf.Tensor) -> Callable:
-        """Create one projection call preserving native linear computation."""
+        """Create one projection call preserving native linear computation.
+
+        Run original, apply the bank slice at site_index for class_ids, then restore the
+        native activation when supplied.
+        """
 
         def call(inputs: tf.Tensor, **kwargs: object) -> tf.Tensor:
-            """Modulate the native linear output and then restore its activation order."""
+            """Modulate the native linear output and then restore its activation order.
+
+            Pass inputs and kwargs to the bound native projection.
+            """
 
             outputs = self.bank.apply(original(inputs, **kwargs), site_index, class_ids)
             return activation(outputs) if activation is not None else outputs
@@ -374,7 +463,14 @@ changing trainability flags.
 
     @contextmanager
     def modulated(self, class_ids: tf.Tensor | None, training: bool = False) -> Iterator[None]:
-        """Own an eager forward exclusively and restore hooks even after exceptions."""
+        """Own an eager forward exclusively and restore hooks even after exceptions.
+
+        Pass a rank-one integer tensor of retained ``class_ids``, one per
+        batch row, or pass None to bypass the gates. With restricted ownership,
+        ``training`` (default False) sets the mode of the selected blocks.
+        The context yields None and removes temporary hooks on exit.
+        RuntimeError rejects traced, concurrent or nested access to the shared network.
+        """
 
         # Python method hooks cannot safely survive tracing or overlap on one network.
         if not tf.executing_eagerly():
@@ -417,7 +513,16 @@ changing trainability flags.
 
     def features(self, images: tf.Tensor, class_ids: tf.Tensor | None = None, 
                  training: bool = False) -> tf.Tensor:
-        """Return native pooled clean features with optional per-row class modulation."""
+        """Return native pooled clean features with optional per-row class modulation.
+
+        Supply clean float32 ``images`` in model coordinates, shape ``[B,H,W,C]``.
+        The network receives timestep zero and the null condition for each row.
+        ``class_ids=None`` (default) bypasses gates. Otherwise provide a
+        length-B integer tensor of bank IDs. With ``training=False`` (default)
+        this is an inference pass. True enables training in the selected scope.
+        The return is a differentiable float32 tensor ``[B,F]`` from the native
+        classifier feature pool before the output head.
+        """
 
         with self.modulated(class_ids, training=training):
             times = tf.zeros(tf.shape(images)[:1], dtype=tf.int32)
@@ -436,6 +541,13 @@ changing trainability flags.
         class token is pooled where available; forced/no-class-token pooling
         averages tokens while excluding only distillation tokens. Those explicit
         DiT choices are recorded rather than labelled paper CLS reproduction.
+
+        ``last_layers`` defaults to 4 and must be an integer from one through
+        the number of active blocks on the sequential route. The returned
+        mapping gives each trailing block's width, pooling and token flags in
+        encoder-then-classifier order, plus their summed feature width.
+        ValueError identifies an invalid depth, changed encoder stop or
+        ambiguous readout path.
         """
 
         # Readouts must not silently shrink the requested depth or use another route.
@@ -472,10 +584,18 @@ changing trainability flags.
 
     def _capture_hook(self, original: Callable, index: int, 
                       captured: list[tuple[int, tf.Tensor]]) -> Callable:
-        """Capture a native block output without changing that block's computation."""
+        """Capture a native block output without changing that block's computation.
+
+        Wrap original to append its block index and token output to captured in execution
+        order.
+        """
 
         def call(inputs: object, **kwargs: object) -> tf.Tensor:
-            """Record each actual native eager execution in chronological order."""
+            """Record each actual native eager execution in chronological order.
+
+            Forward inputs and kwargs to the observed native block and return its original
+            result.
+            """
 
             output = original(inputs, **kwargs)
             captured.append((index, output))
@@ -484,7 +604,14 @@ changing trainability flags.
         return call
 
     def readout_features(self, images: tf.Tensor, last_layers: int = 4) -> tf.Tensor:
-        """Concatenate stopped pooled block outputs for separate linear/kNN evaluation."""
+        """Concatenate stopped pooled block outputs for separate linear/kNN evaluation.
+
+        ``images`` is a clean float32 batch in model coordinates, shape ``[B,H,W,C]``.
+        Read the last ``last_layers`` active blocks (default 4) without modulation
+        in inference mode. Return a float32 ``[B,F]`` tensor with stopped gradients,
+        where F is their summed pooled width. A depth outside the available
+        range or a mismatch between actual and declared block order raises ValueError.
+        """
 
         spec = self.readout_spec(last_layers)
         captured = []
@@ -538,7 +665,11 @@ changing trainability flags.
                 "bank": self.bank.snapshot()}
 
     def restore(self, state: dict[str, object]) -> None:
-        """Restore an exact adapter snapshot after structural native-network checks."""
+        """Restore an exact adapter snapshot after structural native-network checks.
+
+        state must come from snapshot with matching network, branch, block ownership and
+        finite weight arrays. Incompatible state raises ValueError.
+        """
 
         current = self.network.get_weights()
         # This numeric helper cannot authorize architecture changes or class expansion.

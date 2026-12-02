@@ -15,7 +15,27 @@ def make_phase_validation(
     batch_size: int, training_data: tuple[np.ndarray, np.ndarray] | None = None, 
     class_order: Sequence[int] | None = None, network_name: str | None = None, seed: int | None = None
 ) -> Callable[..., dict]:
-    """Measure the held-out macro accuracy, a balanced training subset and fixed denoising loss."""
+    """Build a repeatable, single-pass validation callback for a semantic phase.
+
+    inputs contains raw validation images in native NHWC geometry or MNIST [N,28,28].
+    labels supplies N sparse IDs or N rows of class scores encoded by argmax. groups
+    names classes in learner coordinates. With class_order=None, metric keys use
+    these IDs. Pass an ordered sequence to report original dataset IDs instead.
+    network_name=None evaluates model.test_network_name. batch_size bounds classifier
+    and denoising batches. Supply an integer seed to repeat probe rows, classifier
+    draws and denoising corruptions. The placeholder None raises ValueError.
+
+    With training_data=None the result contains validation diagnostics only. A raw
+    (images, labels) pair additionally measures a fixed balanced training sample of
+    up to 32 rows per class. Every class in groups needs at least one row in each
+    requested split. Missing data or a missing class raises ValueError.
+
+    Call the returned function without arguments to score all native output columns.
+    Passing True restricts competing columns to the class IDs in groups. Both modes
+    use the same group-filtered validation images. The result gives task and class
+    accuracy fractions, the unweighted mean across tasks, and noise_loss on up to
+    32 validation rows per class. A nonfinite noise probe is reported as None.
+    """
 
     from common.learner import _label_ids, _predict_diffusion_classes_on_network
     from common.trainer import _report_evaluation_random_streams
@@ -32,7 +52,11 @@ def make_phase_validation(
     images, ids = np.asarray(inputs)[selected], ids[selected]
 
     def balanced_indices(pool_labels: np.ndarray, purpose: str) -> np.ndarray:
-        """Select up to 32 real examples per seen class once per task."""
+        """Select up to 32 real examples per seen class once per task.
+
+        pool_labels supplies class IDs, and purpose identifies the deterministic sampling
+        stream. A missing group class raises ValueError.
+        """
 
         by_class = [np.flatnonzero(pool_labels == label) for label in class_ids]
         # Every class needs at least one observation to enter a balanced subset.
@@ -57,7 +81,12 @@ def make_phase_validation(
     network_name = model.test_network_name if network_name is None else network_name
 
     def accuracies(batch_images: np.ndarray, batch_labels: np.ndarray, draw_seed: int, candidates: np.ndarray | None) -> tuple[list, dict]:
-        """Reduce one classifier forward per image to both per-task and per-class accuracies."""
+        """Reduce one classifier forward per image to both per-task and per-class accuracies.
+
+        batch_images and batch_labels form the aligned raw cohort. draw_seed fixes
+        classifier randomness. candidates optionally limits argmax to the supplied output
+        columns.
+        """
 
         with _report_evaluation_random_streams(model, seed=draw_seed):
             scores = _predict_diffusion_classes_on_network(model, batch_images, batch_labels, batch_size, network_name, verbose=False)
@@ -69,7 +98,11 @@ def make_phase_validation(
                 {str(original_labels[label]): float(np.mean(correct[batch_labels == label])) for label in class_ids})
 
     def measure(restrict_to_group_classes: bool = False) -> dict:
-        """Return classifier and denoising measurements without advancing training RNGs."""
+        """Return classifier and denoising measurements without advancing training RNGs.
+
+        The default restrict_to_group_classes=False scores all native output columns.
+        True limits argmax to the selected groups. The image cohort is identical.
+        """
 
         candidates = np.asarray(model._map_classes(tf.constant(class_ids))).reshape(-1) if restrict_to_group_classes else None
         row, by_class = accuracies(images, ids, seed, candidates)
@@ -94,13 +127,27 @@ def make_phase_validation(
 
 
 class PhaseEarlyStopping(tf.keras.callbacks.Callback):
-    """Restore the highest trained validation accuracy; min_delta controls only patience."""
+    """Restore the highest measured validation accuracy among trained epochs.
+
+    Record phase entry at epoch zero for comparison. At each scheduled check
+    and at the final epoch, score the updated model. A strict new best saves
+    the supplied variables. Patience counts checks since the last accuracy
+    gain of at least ``min_delta`` in fractional units. Checkpoint selection
+    uses accuracy alone. The observer receives entry, epoch and restored events.
+    """
 
     def __init__(
         self, measure: Callable[[], dict], variables: Sequence[tf.Variable], epoch_steps: int, 
         total_steps: int, patience: int, interval: int, min_delta: float, observe: Callable[[dict], None] | None = None
     ) -> None:
-        """Bind the phase budget, restorable variables and optional durable event observer."""
+        """Bind the phase budget, restorable variables and optional durable event observer.
+
+        measure returns validation metrics. variables supplies the state to snapshot.
+        epoch_steps and total_steps describe virtual epochs and the fit limit. patience
+        counts checks, interval specifies the frequency and min_delta specifies the gain
+        needed to reset patience. With observe=None events stay in this callback's
+        history. A supplied observer receives each event as soon as it is recorded.
+        """
 
         super().__init__()
         self.measure = measure
@@ -118,7 +165,10 @@ class PhaseEarlyStopping(tf.keras.callbacks.Callback):
         self.stopped = False
 
     def _record(self, event: str, epoch: int, metrics: dict) -> dict:
-        """Keep the original validation row and publish before a possible HPO exit."""
+        """Append the full validation record and notify the observer immediately.
+
+        Tag metrics with event and epoch, keeping the complete row in history.
+        """
 
         entry = {"event": event, "epoch": epoch, **metrics}
         self.history.append(entry)
@@ -128,12 +178,19 @@ class PhaseEarlyStopping(tf.keras.callbacks.Callback):
         return entry
 
     def on_train_begin(self, logs: dict | None = None) -> None:
-        """Record the incoming model as a diagnostic reference."""
+        """Record the incoming model as a diagnostic reference.
+
+        Keras supplies optional logs. Validation uses the held-out measurement callable.
+        """
 
         self._record("entry", 0, self.measure())
 
     def on_train_batch_end(self, batch: int, logs: dict | None = None) -> None:
-        """Measure trained checkpoints and apply patience at each scheduled check."""
+        """Measure trained checkpoints and apply patience at each scheduled check.
+
+        batch is the zero-based update index. Optional Keras logs do not determine the
+        selected score. A nonfinite measured accuracy raises ValueError.
+        """
 
         completed = batch + 1
         epoch, remainder = divmod(completed, self.epoch_steps)

@@ -17,7 +17,18 @@ from common.config import Config, load_config, normalize_training_task
 
 
 def _file_identity(path: object, expected: object = None) -> tuple[str, str]:
-    """Resolve one model artifact and reject changes to an already sealed digest."""
+    """Return the resolved absolute path and SHA-256 digest of one artifact.
+
+    Args:
+        path (str | os.PathLike): Local file to read. A leading tilde is expanded.
+        expected (str | None): Expected hexadecimal SHA-256 digest. The default
+            None computes the identity without comparing it to a prior digest.
+
+    Raises:
+        FileNotFoundError: The resolved path is missing or is not a regular file.
+        ValueError: The file's digest differs from the supplied expected value.
+        OSError: The file cannot be opened or read.
+    """
 
     selected = Path(path).expanduser().resolve()
     # Descriptor identities cover one complete artifact, not an inferred directory.
@@ -39,6 +50,18 @@ def specialist_teacher_config(descriptor: Mapping[str, object]) -> Config:
 
     Identity verification belongs to descriptor normalization. This accessor
     supports inspecting an already normalized recipe without model imports.
+
+    Args:
+        descriptor (Mapping[str, object]): A ``format="config"`` descriptor with
+            exactly one inline ``config`` mapping or YAML ``path``.
+
+    Returns:
+        Config: A newly constructed configuration with its section defaults resolved.
+
+    Raises:
+        ValueError: The format is unsupported or the configuration source is ambiguous.
+        TypeError: The inline configuration is not a mapping or has unknown fields.
+        OSError: The YAML file cannot be read.
     """
 
     # Keras archives require their model loader rather than native Config parsing.
@@ -57,7 +80,16 @@ def specialist_teacher_config(descriptor: Mapping[str, object]) -> Config:
 
 
 def _validate_native_specialist(config: Config, role: str) -> None:
-    """Restrict artifact roles to native owners with the required output contract."""
+    """Restrict artifact roles to native owners with the required output contract.
+
+    Args:
+        config (Config): Resolved specialist architecture and training settings.
+        role (str): Requested output role, either classifier or noise.
+
+    Raises:
+        ValueError: Task/model/role combinations are unsupported, the classifier
+            is external, or the specialist would recursively load teachers.
+    """
 
     task = normalize_training_task(config.training.task)
     joint = task == "joint" and config.model.name == "dit_classifier" \
@@ -103,6 +135,19 @@ def normalize_specialist_teacher_descriptors(
     ``num_classes=None`` enables incremental vocabulary growth; a fixed full-width
     native head retains dense schedule-ID conditions. Previously trained target
     heads must already agree with that vocabulary; no output weights are relabeled.
+
+    Args:
+        descriptors (Mapping[str, object] | None): Role-to-descriptor mapping.
+            Each role is optional. None or an empty mapping yields an empty result.
+
+    Returns:
+        dict[str, dict[str, object]]: Detached descriptors keyed by role, with
+            absolute artifact paths and SHA-256 identities where applicable.
+
+    Raises:
+        TypeError: A descriptor or inline configuration has an incompatible type.
+        ValueError: A role, format, native model configuration or digest is incompatible.
+        FileNotFoundError: A named artifact is missing or is not a file.
     """
 
     # Omitting specialists retains the existing previous-snapshot-only API.
@@ -190,6 +235,21 @@ def load_specialist_teacher_descriptors(
     distillation. An optional study seed gives each role an independent construction
     stream, so enabling another teacher does not change its initial random weights.
     This function does not train either teacher.
+
+    Args:
+        descriptors (Mapping[str, object] | None): Role-to-descriptor mapping
+            accepted by normalize_specialist_teacher_descriptors.
+        seed (int | None): Optional master seed for role-specific construction.
+            None uses the current runtime state.
+
+    Returns:
+        dict[str, object]: Constructed models indexed by their supplied roles.
+            None or an empty mapping produces an empty dictionary.
+
+    Raises:
+        ValueError: Artifact verification fails or the Keras archive lacks a
+            compiled optimizer.
+        OSError: A configuration, model archive or weights file cannot be read.
     """
 
     normalized = normalize_specialist_teacher_descriptors(descriptors)
