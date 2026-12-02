@@ -424,7 +424,6 @@ class DiffusionModel(ArgumentSaverModel):
         self._network_holder.add(network, rebuild=False)
         self._ema_holder = models.Sequential(name=f"{self.name}__ema")
         DiffusionModel._refresh_loss_flags(self)
-        DiffusionModel._create_metrics(self)
 
         self.network.build()
         # Clone and initialize the EMA network when EMA tracking is enabled.
@@ -552,6 +551,7 @@ class DiffusionModel(ArgumentSaverModel):
             self.defer_teacher = True
             self._init_config["defer_teacher"] = True
 
+        DiffusionModel._create_metrics(self)
         self.load_schedules()
         self.set_timestep_bounds()
         DiffusionModel.set_current_resolution(self)
