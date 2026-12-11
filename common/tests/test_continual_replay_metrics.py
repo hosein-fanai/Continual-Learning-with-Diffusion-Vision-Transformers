@@ -96,6 +96,22 @@ class ContinualReplayMetricTests(unittest.TestCase):
         self.assertEqual(float(rows[1]["fid"]), second["fid"])
         self.assertNotIn("kid", rows[1])
 
+    def test_tstr_model_and_training_settings_reach_evaluator_and_recovery(self) -> None:
+        """Pass the fresh-probe recipe through the public runner and distinguish it in task checkpoints."""
+
+        recipe = {"model_type": "DNN", "architecture_kwargs": {"hidden_dims": [8]}, "training": {"epochs": 1}}
+        with patch.object(GeneratedReplayEvaluator, "evaluate", autospec=True, return_value={"tstr": 0.5}) as score:
+            details = self._run(replay_tstr=True, replay_tstr_model_kwargs=recipe)
+            evaluator = score.call_args.args[0]
+            self.assertEqual(evaluator.tstr_epochs, 1)
+            self.assertEqual(details["task_replay_metrics"][1]["tstr"], 0.5)
+            descriptor = details["run_descriptor"]["replay"]["candidate_metrics"]
+            self.assertEqual(descriptor["tstr_model_kwargs"], recipe)
+            self.assertNotIn("tstr_epochs", descriptor)
+            legacy = self._run(replay_tstr=True)["run_descriptor"]["replay"]["candidate_metrics"]
+        self.assertNotIn("tstr_model_kwargs", legacy)
+        self.assertEqual(legacy["tstr_epochs"], 10)
+
     def test_test_reference_in_legacy_phase(self) -> None:
         """Use held-out test pixels from the same old classes when the protocol permits them."""
 

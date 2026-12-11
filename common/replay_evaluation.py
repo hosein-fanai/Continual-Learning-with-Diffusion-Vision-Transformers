@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import random
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,7 @@ from common.metrics import ConditionalLabelConsistency, FID, GenerativePrecision
 from common.metrics._features import positive_count
 from common.recovery import capture_rng_state, restore_rng_state
 from common.runtime import derive_seed
+from common.utils import _fit_evaluation_classifier
 
 
 FEATURE_METRICS = frozenset({"fid", "kid", "precision", "recall"})
@@ -122,11 +124,18 @@ class GeneratedReplayEvaluator:
     are original dataset class IDs. With no custom extractor, image metrics use
     pooled ImageNet Inception-v3 features. Each population is independently
     capped at max_samples; the cap also bounds synthetic classifier training.
+    Without tstr_model_kwargs the original one-hidden-layer MLP is fitted.
+    A mapping selects a fresh CNN or DNN with model_type, architecture_kwargs,
+    dropout_rate and compile_args. Its optional training mapping selects epochs,
+    batch_size, validation_split, early_stopping (Keras callback arguments),
+    input_scale, input_offset, shuffle_buffer, verbose and seed. Only generated
+    examples enter the stratified training and validation partitions.
     """
 
     def __init__(
         self, metric_names: Iterable[str], feature_extractor_path: str | Path | None = None, 
-        classifier_path: str | Path | None = None, max_samples: int = 512, tstr_epochs: int = 10
+        classifier_path: str | Path | None = None, max_samples: int = 512, tstr_epochs: int = 10, 
+        tstr_model_kwargs: Mapping[str, object] | None = None
     ) -> None:
         """Select metric names and sources without constructing or loading a model."""
 
@@ -139,11 +148,70 @@ class GeneratedReplayEvaluator:
         if "conditional_label_consistency" in self.metric_names and not classifier_path:
             raise ValueError("conditional_label_consistency requires replay_metric_classifier_path for an independent classifier.")
         self.max_samples = positive_count(max_samples, "replay_metric_max_samples")
+        self.tstr_model_kwargs = None
+        self.tstr_training = {}
+        # A supplied mapping selects the model builder; omission keeps the original MLP.
+        if tstr_model_kwargs is not None and "tstr" in self.metric_names:
+            model_options = dict(tstr_model_kwargs)
+            self.tstr_network_type = model_options.pop("model_type", "CNN")
+            self.tstr_training = dict(model_options.pop("training", {}))
+            unknown = model_options.keys() - {"architecture_kwargs", "dropout_rate", "compile_args"}
+            # Only fresh classifier families accept the sparse replay vocabulary.
+            if str(self.tstr_network_type).lower() not in {"cnn", "dnn"}:
+                raise ValueError(f"TSTR model_type must be CNN or DNN, got {self.tstr_network_type!r}.")
+            if unknown:  # Paths and alternate output vocabularies would change the synthetic-only classifier.
+                raise ValueError(f"Unsupported TSTR model options: {sorted(unknown)}")
+            unknown = self.tstr_training.keys() - {
+                "epochs", "batch_size", "validation_split", "early_stopping", "input_scale", "input_offset", 
+                "shuffle_buffer", "verbose", "seed"
+            }
+            # The replay evaluator owns images and targets, including the validation split.
+            if unknown:
+                raise ValueError(f"Unsupported TSTR training options: {sorted(unknown)}")
+            self.tstr_model_kwargs = model_options
+            tstr_epochs = self.tstr_training.get("epochs", tstr_epochs)
         self.tstr_epochs = positive_count(tstr_epochs, "replay_metric_tstr_epochs") if "tstr" in self.metric_names else tstr_epochs
         self.feature_extractor_path = feature_extractor_path
         self.classifier_path = classifier_path
         self._extractor = None
         self._classifier = None
+
+    def _score_configured_tstr(
+        self, generated: np.ndarray, generated_y: np.ndarray, real: np.ndarray, real_y: np.ndarray, classes: np.ndarray, 
+        batch_size: int, seed: int | None
+    ) -> float | None:
+        """Fit a fresh classifier on generated rows and score the held-out real rows once."""
+
+        options = {"epochs": self.tstr_epochs, "batch_size": batch_size, "verbose": 0, **self.tstr_training}
+        targets = np.searchsorted(classes, generated_y)
+        fraction = options.get("validation_split", 0.)
+        # Stratified splitting needs at least one row of each represented class on each side.
+        if 0 < fraction < 1:
+            counts = np.unique(targets, return_counts=True)[1]
+            val_count = int(np.ceil(len(targets) * fraction))
+            if counts.min() < 2 or min(val_count, len(targets) - val_count) < len(counts):
+                return None  # The requested synthetic holdout cannot be formed from this pool.
+        fit_seed = options.pop("seed", seed)
+        # Draw an independent seed for unseeded callers without touching training's RNGs.
+        if fit_seed is None:
+            fit_seed = int(np.random.default_rng().integers(2 ** 31))
+        global_state = capture_rng_state()
+        try:
+            # Keras generates default layer initializer seeds from Python's random stream.
+            random.seed(fit_seed)
+            np.random.seed(fit_seed)
+            classifier = _fit_evaluation_classifier(
+                generated, targets, len(classes), network_type=self.tstr_network_type, model_kwargs=self.tstr_model_kwargs, 
+                isolated_seed=True, seed=fit_seed, **options
+            )
+            metric = TSTR(dtype="float32")
+            real_targets = np.searchsorted(classes, real_y)
+            for start in range(0, len(real), options["batch_size"]):
+                stop = start + options["batch_size"]
+                metric.test_step(real[start:stop], real_targets[start:stop], classifier)
+            return float(metric.result())
+        finally:
+            restore_rng_state(global_state)
 
     def _features(self, images: np.ndarray, preprocess_mode: str | None, batch_size: int) -> tf.Tensor:
         """Extract finite embedding rows in inference batches from one population."""
@@ -245,7 +313,14 @@ class GeneratedReplayEvaluator:
                         results[component] = float(manifold.result_for(component))
         # A one-class classifier has trivial accuracy regardless of image content.
         if "tstr" in results and len(classes) >= 2:
-            results["tstr"] = _tstr_score(
-                generated, generated_y, real, real_y, classes, self.tstr_epochs, batch_size, seed=derive_seed(seed, "tstr")
-            )
+            tstr_seed = derive_seed(seed, "tstr")
+            # The original MLP uses its own synthetic-only standardization and seeded batch loop.
+            if self.tstr_model_kwargs is None:
+                results["tstr"] = _tstr_score(
+                    generated, generated_y, real, real_y, classes, self.tstr_epochs, batch_size, seed=tstr_seed
+                )
+            else:  # CNN and DNN probes reuse the independent evaluator training implementation.
+                results["tstr"] = self._score_configured_tstr(
+                    generated, generated_y, real, real_y, classes, batch_size, seed=tstr_seed
+                )
         return results

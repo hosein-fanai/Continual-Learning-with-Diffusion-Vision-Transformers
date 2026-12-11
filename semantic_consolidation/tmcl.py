@@ -84,6 +84,8 @@ class TMCLTrainer:
     Each semantic epoch is one Keras epoch with its own progress and mean losses.
     An optional runtime ``phase_accuracy_callback(phase, epoch)`` observes each
     completed representation epoch and the last frozen-network acquisition epoch.
+    A ``phase_end_callback(phase)`` observes each executed semantic phase after
+    its selected weights have been restored.
     """
 
     def __init__(self, wrapper: object, task_classes: list[list[int]], 
@@ -106,6 +108,7 @@ class TMCLTrainer:
         self.phase_accuracy_callback: Callable[[str, int], None] | None = None
         self.phase_validation: Callable[[], dict] | None = None
         self.phase_event_callback: Callable[[str, dict], None] | None = None
+        self.phase_end_callback: Callable[[str], None] | None = None
         self.task_classes = [list(group) for group in task_classes]
         self.class_order = [label for group in self.task_classes for label in group]
         # A fixed unambiguous class schedule is also the recovery identity.
@@ -370,9 +373,13 @@ class TMCLTrainer:
             # Older observers that evaluate the model themselves receive the restored winner once.
             if self.phase_event_callback is None and self.phase_accuracy_callback is not None:
                 self.phase_accuracy_callback(phase.phase, guard.best_epoch)
+        seconds = time.perf_counter() - started
+        # Stage evaluation sees the restored weights and has its own wall time.
+        if self.phase_end_callback is not None:
+            self.phase_end_callback(phase.phase)
         return {
             **selection, 
-            "updates": updates, "seconds": time.perf_counter() - started, "history": history, 
+            "updates": updates, "seconds": seconds, "history": history, 
             "optimizer_total_updates": (sum(int(value.iterations.numpy()) for value in phase.gate_optimizers.values())
                                         if acquisition else int(optimizer.iterations.numpy())), 
             "optimizer_initial_updates": initial_iterations, 

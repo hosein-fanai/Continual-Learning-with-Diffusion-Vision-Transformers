@@ -4,13 +4,14 @@ Run in an authorized remote TensorFlow environment, separately from notebook ker
 """
 
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import tensorflow as tf
 
-from common.learner import _predict_diffusion_classes, _reset_task_random_streams
+from common.learner import _ordinary_accuracy_row, _predict_diffusion_classes, _reset_task_random_streams, _task_readout_modes, continually_learn
 from common.tests.test_clean_classifier_training import CleanClassifierTrainingTests
+from common.tests.test_continual_combination_matrix import image_cohorts
 
 
 class ContinualClassifierEvaluationInputTests(TestCase):
@@ -20,6 +21,64 @@ class ContinualClassifierEvaluationInputTests(TestCase):
     tearDown = CleanClassifierTrainingTests.tearDown
     make_network = CleanClassifierTrainingTests.make_network
     make_wrapper = CleanClassifierTrainingTests.make_wrapper
+
+    def test_independent_task_readouts_preserve_selected_branches(self) -> None:
+        """Only explicit task switches supersede the ordinary and ensemble branch defaults."""
+
+        model = self.make_wrapper(use_ema=True, test_network_name="ema")
+        flags = dict.fromkeys(("raw_single_pass", "ema_single_pass", "raw_ensemble", "ema_ensemble"))
+        options = {"network_name": "raw"}
+        ordinary, ensemble, modes = _task_readout_modes(model, True, True, options, flags)
+        self.assertEqual((ordinary, ensemble), ("ema_single_pass", "raw_ensemble"))
+        self.assertEqual(modes, ["ema_single_pass", "raw_ensemble"])
+        for selected in flags:
+            overrides = {mode: mode == selected for mode in flags}
+            with self.subTest(selected=selected):
+                self.assertEqual(_task_readout_modes(model, True, True, options, overrides)[2], [selected])
+        self.assertEqual(_task_readout_modes(model, True, True, options, dict.fromkeys(flags, False))[2], [])
+        self.assertEqual(_task_readout_modes(model, True, False, options, dict.fromkeys(flags, True))[2], list(flags))
+
+    def test_raw_only_and_standalone_readouts(self) -> None:
+        """A missing EMA cannot masquerade as an independently requested weight copy."""
+
+        model = self.make_wrapper(use_ema=False, test_network_name="raw")
+        flags = dict.fromkeys(("raw_single_pass", "ema_single_pass", "raw_ensemble", "ema_ensemble"))
+        self.assertEqual(_task_readout_modes(model, True, True, {"network_name": "ema"}, flags)[2], 
+                         ["raw_single_pass", "raw_ensemble"])
+        self.assertEqual(_task_readout_modes(None, False, False, {}, flags)[2], ["raw_single_pass"])
+        with self.assertRaisesRegex(ValueError, "EMA network"):
+            _task_readout_modes(model, True, False, {}, {**flags, "ema_single_pass": True})
+        with self.assertRaisesRegex(ValueError, "DiffusionClassifier"):
+            _task_readout_modes(None, False, False, {}, {**flags, "raw_ensemble": True})
+
+    def test_external_stage_receives_requested_views_before_its_own_objective(self) -> None:
+        """A stage owner can score independently and gets the live, per-split explicit diagnostics."""
+
+        model = self.make_wrapper(network=self.make_network(num_classes=None, seed=811), test_network_name="raw")
+        owner = Mock()
+        owner.restore.return_value = 0
+        owner.finish.return_value = {"objective": 0.125}
+        with patch("common.trainer.train_model", return_value={"loss": [0.2]}), \
+             patch("common.learner._ordinary_accuracy_row", wraps=_ordinary_accuracy_row) as ordinary, \
+             patch("common.learner._ensemble_accuracy_row", side_effect=AssertionError("ensemble disabled")):
+            result = continually_learn(
+                class_num=4, class_order=[1, 0, 3, 2], task_size=2, max_tasks=1, load_dataset_fn=image_cohorts, generative_model=model, 
+                use_generative_model_classifier=True, reinstantiate_optimizer=True, use_loaded_opt=True, 
+                generative_model_kwargs={"train_num": 4}, use_generative_replay=False, accuracy_stage=owner, use_ensemble_accuracy=True, 
+                evaluate_after_joint_training=True, evaluate_task_raw_single_pass=True, evaluate_task_raw_ensemble=False, 
+                evaluate_task_ema_ensemble=False, batch_size=3, epochs=1, plot_results=False, 
+                show_generated_images=False, show_network_summary=False, verbose=False, seed=811
+            )
+        self.assertEqual(result, {"objective": 0.125})
+        self.assertEqual(ordinary.call_count, 2)
+        student, images, labels, groups, _, resource = owner.finish.call_args.args
+        self.assertIs(student, model)
+        self.assertEqual(len(images), len(labels))
+        self.assertEqual(groups, [[0, 1]])
+        readouts = resource["accuracy_evaluations"]
+        self.assertEqual(set(readouts), {"test", "validation"})
+        self.assertEqual(set(readouts["validation"]), {"raw_single_pass"})
+        self.assertEqual(readouts["test"], resource["stage_evaluations"]["joint"]["readouts"])
 
     def test_cap_zero_and_64_match_wrapper_classifier_inputs_without_label_leakage(self) -> None:
         """The HPO matrix receives the same selected classifier view as native tests."""

@@ -632,8 +632,21 @@ feature distance, set `replay_metric_feature_extractor_path` to a saved Keras
 model that accepts loader-space images and returns a feature matrix.
 Conditional label consistency requires `replay_metric_classifier_path` pointing
 to a saved independent Keras classifier. It must accept loader-space inputs and
-return scores indexed by original dataset class ID. TSTR fits a fresh MLP for
-`replay_metric_tstr_epochs` epochs (10 by default).
+return scores indexed by original dataset class ID.
+
+TSTR fits a fresh classifier for each replay pool. The default is a 128-unit
+MLP trained for `replay_metric_tstr_epochs` epochs (10 by default).
+`replay_tstr_model_kwargs` selects a builder `model_type` of `CNN` or `DNN`
+and accepts `architecture_kwargs`, `dropout_rate`, and `compile_args`. Its
+`training` mapping accepts `epochs`, `batch_size`, `input_scale`,
+`input_offset`, `shuffle_buffer`, `validation_split`, `early_stopping`,
+`verbose`, and `seed`. An explicit `training.epochs` overrides the epoch
+default. `validation_split` reserves a stratified fraction of the sampled
+generated images. `early_stopping` takes Keras EarlyStopping arguments.
+The trained classifier then scores the held-out real images from the replayed
+classes. The [MNIST notebook](<../files/notebooks/MNIST Semantic Continual DiT CLF HPOed.ipynb>)
+shares one CNN architecture and training configuration between its real-data
+evaluator and its synthetic-only TSTR classifiers.
 
 Use `return_details=True` to read `result["task_replay_metrics"]`, one dictionary
 per task. A task without measured generated replay has an empty dictionary.
@@ -641,6 +654,40 @@ per task. A task without measured generated replay has an empty dictionary.
 directory. A direct call can set `replay_metrics_csv_path="results/replay.csv"` to
 choose its destination. The same setting overrides the configured destination.
 The CSV uses zero-based task indices and leaves unavailable measurements blank.
+
+### Stage and task accuracy
+
+`evaluate_after_joint_training`, `evaluate_after_pretraining`,
+`evaluate_after_modulation`, and `evaluate_after_consolidation` each default to
+`True`. A stage produces a report when it actually runs. A restored best epoch
+is evaluated before the next stage begins. Stage reports use seen-class
+validation examples in development and seen-class test examples in legacy,
+confirmation, and benchmark runs.
+
+The four task-end controls select the same readouts for every enabled stage.
+
+| Network | Single pass | Timestep ensemble |
+|---|---|---|
+| Raw | `evaluate_task_raw_single_pass` | `evaluate_task_raw_ensemble` |
+| EMA | `evaluate_task_ema_single_pass` | `evaluate_task_ema_ensemble` |
+
+Each control defaults to `None` and inherits the existing branch and inference
+settings. `True` selects that readout and `False` skips it. Select all four
+explicitly to compare both networks on identical examples. EMA readouts
+require an EMA network, and timestep ensembles require a diffusion classifier.
+Each reported accuracy pools examples across learned classes. The accompanying
+per-task scores show how earlier groups fare as new groups arrive.
+
+With `return_details=True`, inspect
+`stage_evaluations[i]["consolidation"]["readouts"]` for the retained
+consolidation state and `task_accuracy_evaluations[i]["test"]` for the
+test-enabled task endpoint. Development uses the `"validation"` key.
+Each mapping provides `accuracy` and `task_accuracies` for its enabled
+modes, such as `"raw_single_pass"` and `"ema_ensemble"`. The original
+accuracy matrices still follow the configured primary branch and
+`use_ensemble_accuracy`. Explicitly disabling that readout leaves its score
+unavailable. The direct API and the `continually_learn` YAML section use the
+same controls.
 
 Generated-image previews are enabled by default and display one randomly
 selected image for each class represented in the generated replay pool. Set

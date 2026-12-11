@@ -1,8 +1,9 @@
 """Initialize notebook paths, plot outputs, extract features, and persist samples.
 
 The plotting helpers display figures or save static images, CSV histories, and
-GIF trajectories. Feature extraction uses a frozen Xception trunk and can save
-label-split metadata. Numeric sample archives default to non-pickled storage;
+GIF trajectories. Replay evaluators can use a fitted CNN or DNN and its frozen
+hidden features. The Xception feature exporter can save label-split metadata.
+Numeric sample archives default to non-pickled storage;
 legacy object arrays require explicit trust opt-in when loading. File writers
 use their supplied paths and generally expect parent directories to exist.
 """
@@ -70,6 +71,192 @@ def init(gpu_mem_limit: int | None = None) -> None:
             except RuntimeError as e:
                 print(e)
                 print("Could not limit gpu memory.")
+
+
+def _save_evaluation_network(model: object, path: Path) -> Path:
+    """Publish a complete Keras model only after serialization succeeds."""
+
+    from tempfile import TemporaryDirectory
+
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as staging:
+        candidate = Path(staging) / path.name
+        model.save(candidate)
+        candidate.replace(path)
+    return path
+
+
+def create_pretrained_network(
+    x_train: np.ndarray, y_train: np.ndarray, path: str | os.PathLike[str], class_num: int, 
+    network_type: str = "CNN", epochs: int = 10, batch_size: int = 128, 
+    validation_data: tuple[np.ndarray, np.ndarray] | None = None, 
+    model_kwargs: Mapping[str, object] | None = None, fit_kwargs: Mapping[str, object] | None = None, 
+    input_scale: float = 1., input_offset: float = 0., shuffle_buffer: int | None = None, 
+    verbose: bool | int = 1, seed: int | None = None, **validation_options: object
+) -> Path:
+    """Fit an independent CNN or DNN on supplied arrays and save the complete classifier.
+
+    ``path`` is a .keras or .h5 file. Outputs are probabilities in original
+    class-ID order. Supply sparse IDs or full-width one-hot targets and use the
+    same encoding for validation. No dataset or test split is loaded here.
+    ``network_type``, ``class_num``, and ``model_kwargs`` select the classifier
+    through :func:`common.model_builder.get_model`. Model options include
+    ``architecture_kwargs``, ``dropout_rate``, and Keras ``compile_args``.
+    A DNN defaults to a 128-unit hidden layer for feature extraction.
+
+    ``input_scale`` and ``input_offset`` implement ``x * scale + offset`` in
+    the saved graph. Supply arrays in the same coordinates used for inference.
+    CNN inputs can be grayscale images without their trailing channel axis.
+    ``epochs``, ``batch_size``, ``validation_data`` and additional ``fit_kwargs``
+    (e.g. callbacks) go to Keras fit. ``shuffle_buffer=None`` passes arrays
+    directly to Keras. A buffer size uses the project's seeded dataset pipeline
+    with partial batches retained and validation in its original order.
+    ``verbose`` controls training output. ``seed`` configures the builder's seed.
+    Optional ``validation_split`` reserves a stratified fraction of the supplied
+    training rows. An ``early_stopping`` mapping configures a fresh Keras
+    EarlyStopping callback. Returns the fitted classifier's path.
+    """
+
+    path = Path(path)
+    # Fail before a potentially long fit when Keras could not load the saved file.
+    if path.suffix not in {".keras", ".h5", ".hdf5"}:
+        raise ValueError("The classifier path must name a .keras or .h5 model file.")
+    classifier = _fit_evaluation_classifier(
+        x_train, y_train, class_num, network_type, epochs, batch_size, validation_data, model_kwargs, 
+        fit_kwargs, input_scale, input_offset, shuffle_buffer, isolated_seed=False, 
+        verbose=verbose, seed=seed, **validation_options
+    )
+    return _save_evaluation_network(classifier, path)
+
+
+def _fit_evaluation_classifier(
+    x_train: np.ndarray, y_train: np.ndarray, class_num: int, network_type: str = "CNN", 
+    epochs: int = 10, batch_size: int = 128, validation_data: tuple[np.ndarray, np.ndarray] | None = None, 
+    model_kwargs: Mapping[str, object] | None = None, fit_kwargs: Mapping[str, object] | None = None, 
+    input_scale: float = 1., input_offset: float = 0., shuffle_buffer: int | None = None, 
+    validation_split: float = 0., early_stopping: Mapping[str, object] | None = None, 
+    isolated_seed: bool = False, verbose: bool | int = 1, seed: int | None = None
+) -> object:
+    """Fit the same builder classifier for a reusable evaluator or a fresh synthetic-only probe.
+
+    With isolated_seed the caller owns the initializer RNG scope. The builder
+    leaves the global TF seed alone and the dataset uses the supplied shuffle seed.
+    """
+
+    from copy import deepcopy
+    from sklearn.model_selection import train_test_split
+    from tensorflow import keras
+    from common.dataloader import get_dataset
+    from common.model_builder import get_model
+
+
+    network_type = network_type.lower()
+    # Other model families expose different inputs and output-head contracts.
+    if network_type not in {"cnn", "dnn"}:
+        raise ValueError("network_type must be CNN or DNN.")
+    # Validation rows always come from the supplied population unless passed explicitly.
+    if validation_split:
+        if validation_data is not None:  # Both sources would make checkpoint selection ambiguous.
+            raise ValueError("Choose either validation_data or a stratified validation_split.")
+        x_train, x_val, y_train, y_val = train_test_split(
+            x_train, y_train, test_size=validation_split, random_state=seed, stratify=y_train
+        )
+        validation_data = (x_val, y_val)
+
+    input_shape = tuple(x_train.shape[1:])
+    options = dict(model_kwargs or {})
+    architecture = dict(options.pop("architecture_kwargs", {}))
+    # The loader stores grayscale MNIST without the channel dimension used by Conv2D.
+    model_shape = (*input_shape, 1) if network_type == "cnn" and len(input_shape) == 2 else input_shape
+    model_shape = tuple(architecture.setdefault("input_shape", model_shape))
+    # The builder's linear DNN default has no learned hidden representation.
+    if network_type == "dnn":
+        architecture.setdefault("hidden_dims", tuple([128]))
+    # Keras normalizes serialized optimizer names in place. Keep the shared recipe intact.
+    compile_args = deepcopy(options.pop("compile_args", {}))
+    # Sparse targets already match the builder's default cross-entropy loss.
+    if y_train.ndim == 2 and y_train.shape[1] > 1:
+        # A missing class column changes the interpretation of all subsequent IDs.
+        if y_train.shape[1] != class_num:
+            raise ValueError("One-hot targets must have one column per original class ID.")
+        compile_args.setdefault("loss", "categorical_crossentropy")
+    base = get_model(
+        class_num=class_num, model_type=network_type, architecture_kwargs=architecture, 
+        compile_args=compile_args, verbose=False, seed=None if isolated_seed else seed, **options
+    )
+
+    # Keep preprocessing in both the classifier and any embedding graph derived from it.
+    inputs = keras.Input(shape=input_shape, dtype="float32")
+    values = keras.layers.Rescaling(input_scale, offset=input_offset, dtype="float32")(inputs)
+    # Make the raw inputs match the builder's configured input shape.
+    if input_shape != model_shape:
+        values = keras.layers.Reshape(model_shape)(values)
+    for layer in base.layers:
+        values = layer(values)
+    classifier = keras.Model(inputs, values)
+    classifier.compile_from_config(base.get_compile_config())
+    fit_options = dict(fit_kwargs or {})
+    # Construct a separate callback for each fit so its retained weights never cross pools.
+    if early_stopping is not None:
+        # A validation monitor cannot select a checkpoint without held-out rows.
+        if early_stopping.get("monitor", "val_loss").startswith("val_") and validation_data is None:
+            raise ValueError("Validation-based early stopping requires validation_data or validation_split.")
+        fit_options["callbacks"] = [*fit_options.get("callbacks", []), keras.callbacks.EarlyStopping(**early_stopping)]
+    # A configured TSTR probe always uses an explicitly seeded input pipeline.
+    if isolated_seed and shuffle_buffer is None:
+        shuffle_buffer = len(x_train)
+    # The optional dataset route implements the archived bounded-shuffle protocol.
+    if shuffle_buffer is not None:
+        # Training and validation use separate pipelines so only training is shuffled.
+        x_train = get_dataset(
+            x_train, y_train, shuffle_buffer=min(len(x_train), shuffle_buffer), batch_size=batch_size, 
+            drop_remainder=False, seed=seed
+        )
+        if validation_data is not None:  # Keep all validation rows in their original order.
+            validation_data = get_dataset(
+                validation_data[0], validation_data[1], shuffle_buffer=0, batch_size=batch_size, drop_remainder=False
+            )
+        y_train, batch_size = None, None
+        fit_options.setdefault("shuffle", False)
+    classifier.fit(
+        x_train, y_train, epochs=epochs, batch_size=batch_size, validation_data=validation_data, 
+        verbose=verbose, **fit_options
+    )
+    return classifier
+
+
+def create_feature_extractor(
+    classifier_path: str | os.PathLike[str], path: str | os.PathLike[str], layer_name: str | None = None
+) -> Path:
+    """Save a frozen embedding model from a classifier made by create_pretrained_network.
+
+    The default embedding is the input to the final dropout, immediately before
+    the softmax head. This selects the CNN's global pooling output or the DNN's
+    last hidden representation. ``layer_name`` can select another trained
+    representation with one feature vector per input. The output model keeps the
+    classifier's input preprocessing and fitted weights. Returns its saved path.
+    """
+
+    from tensorflow import keras
+
+
+    path = Path(path)
+    # The two artifacts serve independent roles and must both survive conversion.
+    if Path(classifier_path).resolve() == path.resolve():
+        raise ValueError("Save the feature extractor to a different path from its classifier.")
+    classifier = keras.models.load_model(classifier_path, compile=False)
+    # The builder adds dropout immediately before its class head.
+    features = classifier.layers[-2].input if layer_name is None else classifier.get_layer(layer_name).output
+    # The replay evaluator consumes one embedding row per image.
+    if len(features.shape) != 2 or features is classifier.outputs[0]:
+        raise ValueError("Select a hidden layer that returns one feature vector per example.")
+    extractor = keras.Model(classifier.inputs[0], features)
+    # Flattening or rescaling alone would only expose a copy of the input pixels.
+    if not extractor.trainable_weights:
+        raise ValueError("A learned embedding needs a trained hidden layer. For a DNN, set hidden_dims.")
+    extractor.trainable = False
+    return _save_evaluation_network(extractor, path)
 
 
 def extract_features(

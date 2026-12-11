@@ -70,6 +70,103 @@ class GeneratedReplayEvaluationTests(unittest.TestCase):
             self.assertEqual(result, {"tstr": 0.5})
             self.assertEqual(evaluator.evaluate(x[:1], y[:1], x[:1], y[:1], [8]), {"tstr": None})
 
+    def test_builder_tstr_fits_each_cnn_only_on_synthetic_train_and_validation(self) -> None:
+        """Fit two fresh CNNs, inspect the synthetic splits, and score their retained weights on real images."""
+
+        generated = np.broadcast_to(np.arange(16, dtype=np.uint8)[:, None, None], (16, 6, 6)).copy()
+        labels = np.tile([8, 2], 8)
+        real = np.full((4, 6, 6, 1), 255, dtype=np.uint8)
+        real_labels = np.array([2, 8, 2, 8])
+        options = {
+            "model_type": "CNN", "architecture_kwargs": {"conv_filters": [3], "conv_depths": [1], "first_kernel_size": 3}, 
+            "compile_args": {"optimizer": {"class_name": "Adam", "config": {"learning_rate": 0.001}}}, 
+            "training": {
+                "epochs": 4, "batch_size": 4, "validation_split": 0.25, "input_scale": 1 / 255, 
+                "shuffle_buffer": 16, "verbose": 0, "seed": 42, 
+                "early_stopping": {"monitor": "val_accuracy", "patience": 1, "mode": "max", "min_delta": 2., "restore_best_weights": True}
+            }
+        }
+        evaluator = GeneratedReplayEvaluator(["tstr"], tstr_epochs=1, tstr_model_kwargs=options)
+        fit = tf.keras.Model.fit
+        models = []
+
+        def replay_rows(dataset: tf.data.Dataset) -> tuple[np.ndarray, np.ndarray]:
+            """Read the unique pixel value and remapped label for every generated row."""
+
+            batches = list(dataset.as_numpy_iterator())
+            pixels = np.concatenate([x.reshape(len(x), -1)[:, 0] for x, y in batches])
+            return pixels, np.concatenate([y for x, y in batches])
+
+        def inspect_fit(model: tf.keras.Model, x: tf.data.Dataset, *args: object, **kwargs: object) -> object:
+            """Validate each partition and compare the scoring model with the restored best epoch."""
+
+            models.append(model)
+            self.assertEqual(model.output_shape[-1], 2)
+            self.assertTrue(any(isinstance(layer, tf.keras.layers.Conv2D) for layer in model.layers))
+            self.assertEqual(int(model.optimizer.iterations), 0)
+            self.assertEqual(kwargs["epochs"], 4)
+            train_pixels, train_labels = replay_rows(x)
+            val_pixels, val_labels = replay_rows(kwargs["validation_data"])
+            self.assertEqual((len(train_pixels), len(val_pixels)), (12, 4))
+            np.testing.assert_array_equal(np.sort(np.r_[train_pixels, val_pixels]), np.arange(16))
+            np.testing.assert_array_equal(train_labels, 1 - train_pixels % 2)
+            np.testing.assert_array_equal(val_labels, 1 - val_pixels % 2)
+            np.testing.assert_array_equal(np.bincount(val_labels), [2, 2])
+            history = fit(model, x, *args, **kwargs)
+            self.assertEqual(history.epoch, [0, 1])
+            self.assertEqual(int(model.optimizer.iterations), 6)
+            early = next(callback for callback in kwargs["callbacks"] if isinstance(callback, tf.keras.callbacks.EarlyStopping))
+            self.assertEqual(early.best_epoch, 0)
+            for actual, best in zip(model.get_weights(), early.best_weights):
+                np.testing.assert_array_equal(actual, best)
+            return history
+
+        # The next eager TF draw must match the baseline despite fitting and scoring two fresh models.
+        tf.random.set_seed(37)
+        prefix = tf.random.uniform([4])
+        expected = tf.random.uniform([4])
+        tf.random.set_seed(37)
+        np.testing.assert_array_equal(tf.random.uniform([4]), prefix)
+        python_state = random.getstate()
+        numpy_state = np.random.get_state()
+        with patch.object(tf.keras.Model, "fit", autospec=True, side_effect=inspect_fit):
+            for _ in range(2):
+                self.assertEqual(evaluator.evaluate(generated, labels, real, real_labels, [8, 2], batch_size=3), {"tstr": .5})
+        self.assertIsNot(models[0], models[1])
+        self.assertEqual(options["compile_args"]["optimizer"]["class_name"], "Adam")
+        np.testing.assert_array_equal(tf.random.uniform([4]), expected)
+        self.assertEqual(random.getstate(), python_state)
+        np.testing.assert_equal(np.random.get_state(), numpy_state)
+
+    def test_builder_tstr_omits_infeasible_synthetic_validation(self) -> None:
+        """A missing stratified holdout gives an unavailable score before allocating the classifier."""
+
+        evaluator = GeneratedReplayEvaluator(["tstr"], tstr_model_kwargs={
+            "model_type": "DNN", "training": {"validation_split": 0.25}
+        })
+        with patch.object(tf.keras.Model, "fit", side_effect=AssertionError("unexpected fit")):
+            self.assertEqual(evaluator.evaluate(np.zeros((3, 1)), [2, 2, 8], np.zeros((2, 1)), [2, 8], [2, 8]), {"tstr": None})
+
+    def test_failed_builder_tstr_restores_global_training_streams(self) -> None:
+        """A failure after classifier construction preserves the caller's next random draws."""
+
+        evaluator = GeneratedReplayEvaluator(["tstr"], tstr_model_kwargs={"model_type": "DNN", "training": {"seed": 84}})
+        x = np.arange(4, dtype=np.float32)[:, None]
+        y = np.array([3, 5, 3, 5])
+        tf.random.set_seed(71)
+        tf.random.uniform([3])
+        expected = tf.random.uniform([3])
+        tf.random.set_seed(71)
+        tf.random.uniform([3])
+        python_state = random.getstate()
+        numpy_state = np.random.get_state()
+        with patch.object(tf.keras.Model, "fit", side_effect=RuntimeError("test fit failure")):
+            with self.assertRaisesRegex(RuntimeError, "test fit failure"):
+                evaluator.evaluate(x, y, x, y, [3, 5], seed=27)
+        np.testing.assert_array_equal(tf.random.uniform([3]), expected)
+        self.assertEqual(random.getstate(), python_state)
+        np.testing.assert_equal(np.random.get_state(), numpy_state)
+
     def test_empty_or_absent_reference_never_loads_a_feature_network(self) -> None:
         """Missing data carries explicit unavailable values without downloading weights."""
 

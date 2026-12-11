@@ -99,6 +99,42 @@ class ReplayConfigTests(unittest.TestCase):
         explicit_none = ContinuallyLearnConfig(buffer_kwargs=None)
         self.assertIsNone(explicit_none.buffer_kwargs)
 
+    def test_stage_and_task_readouts_round_trip_through_yaml(self) -> None:
+        """Preserve explicit False controls and the distinction between omitted and selected modes."""
+
+        defaults = ContinuallyLearnConfig().kwargs()
+        stage_controls = ("evaluate_after_joint_training", "evaluate_after_pretraining", 
+                          "evaluate_after_modulation", "evaluate_after_consolidation")
+        task_controls = ("evaluate_task_raw_single_pass", "evaluate_task_ema_single_pass", 
+                         "evaluate_task_raw_ensemble", "evaluate_task_ema_ensemble")
+        self.assertTrue(all(defaults[key] is True for key in stage_controls))
+        self.assertTrue(all(defaults[key] is None for key in task_controls))
+        overrides = {**dict.fromkeys(stage_controls, False), "evaluate_task_raw_single_pass": False, 
+                     "evaluate_task_ema_ensemble": True}
+        config = Config(continually_learn=overrides)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            save_config(config, path)
+            restored = load_config(path).continually_learn.kwargs()
+        self.assertEqual(restored, {**defaults, **overrides})
+
+    def test_tstr_model_and_training_settings_round_trip(self) -> None:
+        """Preserve the optional synthetic classifier recipe through YAML and direct keyword export."""
+
+        self.assertIsNone(ContinuallyLearnConfig().replay_tstr_model_kwargs)
+        recipe = {
+            "model_type": "CNN", "architecture_kwargs": {"conv_filters": [32, 64], "conv_depths": [2, 2]}, 
+            "training": {"epochs": 25, "batch_size": 128, "validation_split": 0.1, 
+                         "early_stopping": {"monitor": "val_accuracy", "patience": 5}}
+        }
+        config = Config(continually_learn={"replay_tstr": True, "replay_tstr_model_kwargs": recipe})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tstr.yaml"
+            save_config(config, path, shorten=True)
+            restored = load_config(path).continually_learn.kwargs()
+        self.assertTrue(restored["replay_tstr"])
+        self.assertEqual(restored["replay_tstr_model_kwargs"], recipe)
+
     def test_strategy_round_trips_through_yaml(self) -> None:
         """A nondefault reservoir policy survives full YAML serialization.
 

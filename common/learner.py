@@ -34,13 +34,14 @@ import numpy as np
 import yaml
 
 from copy import deepcopy
+from contextlib import contextmanager, nullcontext
 
 from pathlib import Path
 
 import time
 import warnings
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from common.config import Config, normalize_training_task, resolve_continual_schedule
 from common.utils import CL_plot
@@ -668,6 +669,45 @@ def _remap_continual_labels(
     return remapped.astype(label_array.dtype).reshape(label_array.shape)
 
 
+@contextmanager
+def _task_readout_random_streams(model: tf.keras.Model, network: tf.keras.Model, seed: int) -> Iterator[None]:
+    """Isolate a task readout and pair the native inference draws of matching raw and EMA branches."""
+
+    from common.random import SeedStream
+    from common.trainer import _report_evaluation_random_streams
+
+
+    globals_before = capture_rng_state()
+    saved = {}
+    try:
+        # A standalone Keras classifier can own metrics independent of the wrapper.
+        for owner in (model, network):
+            for variable in getattr(owner, "metrics_variables", ()):
+                # The wrapper and its network can expose the same metric variable.
+                if id(variable) not in saved:
+                    saved[id(variable)] = (variable, variable.numpy().copy())
+        # Some variational layers sample even in inference mode. Corresponding
+        # layers across raw and EMA use the same draws regardless of training history.
+        for index, layer in enumerate(network._flatten_layers()):
+            # Native variational layers draw from project-managed PHILOX counters.
+            if isinstance(layer, SeedStream):
+                variable = layer.state
+                saved[id(variable)] = (variable, variable.numpy().copy())
+                variable.assign([0, 0, derive_seed(seed, "native_stream", index)])
+            for offset, generator in enumerate(getattr(layer, "_seed_generators", ())):
+                variable = generator.state
+                # A Keras random generator may be tracked by several nested layers.
+                if id(variable) not in saved:
+                    saved[id(variable)] = (variable, variable.numpy().copy())
+                    variable.assign([derive_seed(seed, "keras_stream", index, offset), 0])
+        with _report_evaluation_random_streams(model, seed):
+            yield
+    finally:
+        for variable, original in saved.values():
+            variable.assign(original)
+        restore_rng_state(globals_before)
+
+
 def _predict_diffusion_classes(
     model: DiffusionClassifier, 
     x: np.ndarray, 
@@ -770,7 +810,7 @@ def _predict_diffusion_classes_on_network(
 
 def _ordinary_accuracy_row(
     model: tf.keras.Model, inputs: np.ndarray, labels: np.ndarray, learned_groups: Sequence[Sequence[int]], 
-    total_group_num: int, batch_size: int, diffusion_classifier: bool, verbose: bool | int
+    total_group_num: int, batch_size: int, diffusion_classifier: bool, verbose: bool | int, network_name: str | None = None
 ) -> tuple[float, list[float]]:
     """Score the classifier and return example-weighted and per-task accuracies.
 
@@ -784,6 +824,7 @@ def _ordinary_accuracy_row(
         diffusion_classifier (bool): Use wrapper inference and map target IDs to
             head columns when true. Otherwise use the model's predict method.
         verbose (bool | int): Inference progress setting.
+        network_name (str | None): Select a native diffusion branch. None uses the wrapper's configured test branch.
 
     Returns:
         tuple[float, list[float]]: Fraction correct across all examples and a
@@ -793,7 +834,11 @@ def _ordinary_accuracy_row(
     label_ids = _label_ids(labels)
     # A diffusion classifier can map dataset class IDs into a different output-column order.
     if diffusion_classifier:
-        predictions = _predict_diffusion_classes(model, inputs, label_ids, batch_size, verbose=verbose)
+        # Preserve default routing when a specific native copy was not requested.
+        if network_name is None:
+            predictions = _predict_diffusion_classes(model, inputs, label_ids, batch_size, verbose=verbose)
+        else:  # Score the other native copy without changing the model's evaluation policy.
+            predictions = _predict_diffusion_classes_on_network(model, inputs, label_ids, batch_size, network_name, verbose=verbose)
         target_ids = np.asarray(model._map_classes(tf.convert_to_tensor(label_ids)))
     # A standalone classifier uses the dataset's class IDs directly.
     else:
@@ -824,6 +869,42 @@ def _accuracy_by_task(correct: np.ndarray, label_ids: np.ndarray, learned_groups
         if np.any(selected):
             row[group_index] = float(np.mean(correct[selected]))
     return float(np.mean(correct)), row
+
+
+def _task_readout_modes(
+    model: tf.keras.Model | None, attached_classifier: bool, evaluate_ensemble: bool, 
+    ensemble_options: Mapping[str, object], overrides: Mapping[str, bool | None]
+) -> tuple[str, str, list[str]]:
+    """Resolve the legacy primary branches and the task readouts actually requested."""
+
+    has_ensemble = isinstance(model, DiffusionClassifier)
+    has_ema = has_ensemble and model.use_ema
+    test_branch = getattr(model, "test_network_name", "raw")
+    ordinary_branch = test_branch if attached_classifier and has_ema else "raw"
+    ensemble_branch = ensemble_options.get("network_name", test_branch)
+    # Existing EMA selectors resolve to the raw network on wrappers created without an EMA copy.
+    if ensemble_branch == "ema" and not has_ema:
+        ensemble_branch = "raw"
+    ordinary_mode = f"{ordinary_branch}_single_pass"
+    ensemble_mode = f"{ensemble_branch}_ensemble"
+    if evaluate_ensemble and ensemble_branch not in ("raw", "ema"):  # Legacy selectors identify a single native branch.
+        raise ValueError("Ensemble accuracy network_name must be raw or ema.")
+    modes = []
+    for mode, override in overrides.items():
+        # A null switch inherits its previous selection; all other choices are actual booleans.
+        if override is not None and not isinstance(override, (bool, np.bool_)):
+            raise TypeError(f"evaluate_task_{mode} must be a boolean or None.")
+        enabled = (mode == ordinary_mode or (evaluate_ensemble and mode == ensemble_mode)) if override is None else override
+        if not enabled:  # Disabled paths must never reach inference.
+            continue
+        if mode.endswith("_ensemble") and not has_ensemble:  # Only a diffusion classifier owns timestep predictions.
+            raise ValueError(f"{mode} requires a DiffusionClassifier or DiffusionClassifierV2.")
+        if mode.startswith("ema_") and not has_ema:  # An explicit EMA request cannot be filled with raw predictions.
+            raise ValueError(f"{mode} requires an available EMA network.")
+        if mode == "ema_single_pass" and not attached_classifier:  # Standalone classifiers supply the raw readout.
+            raise ValueError("ema_single_pass requires the attached EMA diffusion classifier.")
+        modes.append(mode)
+    return ordinary_mode, ensemble_mode, modes
 
 
 def _ensemble_accuracy_row(
@@ -1471,11 +1552,20 @@ def _run_continual_tasks(
     replay_recall: bool = False, 
     replay_conditional_label_consistency: bool = False, 
     replay_tstr: bool = False, 
+    replay_tstr_model_kwargs: Mapping[str, object] | None = None, 
     replay_metric_feature_extractor_path: str | None = None, 
     replay_metric_classifier_path: str | None = None, 
     replay_metric_max_samples: int = 512, 
     replay_metric_tstr_epochs: int = 10, 
     replay_metrics_csv_path: str | None = None, 
+    evaluate_task_raw_single_pass: bool | None = None, 
+    evaluate_task_ema_single_pass: bool | None = None, 
+    evaluate_task_raw_ensemble: bool | None = None, 
+    evaluate_task_ema_ensemble: bool | None = None, 
+    evaluate_after_joint_training: bool = True, 
+    evaluate_after_pretraining: bool = True, 
+    evaluate_after_modulation: bool = True, 
+    evaluate_after_consolidation: bool = True, 
     verbose: bool | int = True, 
     seed: int | None = None
 ) -> list[float] | dict[str, object]:
@@ -1627,13 +1717,17 @@ def _run_continual_tasks(
             Defaults to ``False``.
         replay_tstr (bool): Accuracy on held-out real data of a fresh classifier trained on generated candidates.
             Defaults to ``False``.
+        replay_tstr_model_kwargs (Mapping[str, object] | None): Model and fit settings for a fresh synthetic-only
+            CNN or DNN probe. Supply model_type, architecture_kwargs, dropout_rate, compile_args, and a
+            training mapping for epochs, batch_size, validation_split, early_stopping, preprocessing and
+            shuffling. Defaults to ``None``, which selects the original 128-unit MLP.
         replay_metric_feature_extractor_path (str | None): Optional saved Keras feature model on loader values. None selects ImageNet InceptionV3.
             Defaults to ``None``.
         replay_metric_classifier_path (str | None): Saved independent Keras classifier on loader values with original dataset-ID columns.
             Defaults to ``None``.
         replay_metric_max_samples (int): Maximum rows per population for the optional common.metrics evaluations.
             Defaults to ``512``.
-        replay_metric_tstr_epochs (int): Synthetic-only epochs for each fresh TSTR classifier.
+        replay_metric_tstr_epochs (int): Synthetic-only epochs unless replay_tstr_model_kwargs.training.epochs is set.
             Defaults to ``10``.
         replay_metrics_csv_path (str | None): Optional CSV destination for generated replay metrics. Overrides the default reporting.save_csv destination.
             Defaults to ``None``.
@@ -1665,6 +1759,15 @@ def _run_continual_tasks(
             evaluate_ensemble_accuracy, including network, timesteps, weighting, heads,
             compute mode, and optional seed; None uses wrapper defaults. Defaults to
             ``None``.
+        evaluate_task_raw_single_pass (bool | None): Score the raw classifier once per image.
+            None follows the configured ordinary accuracy branch. Applies to every permitted evaluation split.
+        evaluate_task_ema_single_pass (bool | None): Score the EMA classifier once per image. True requires its EMA copy.
+            None follows the configured ordinary accuracy branch.
+        evaluate_task_raw_ensemble (bool | None): Score the raw diffusion classifier with its timestep ensemble.
+            None follows the existing ensemble flag and branch. False disables this specific readout.
+        evaluate_task_ema_ensemble (bool | None): Score the EMA diffusion classifier with its timestep ensemble.
+            None follows the existing ensemble flag and branch. Turning off all four skips task accuracy inference.
+            Explicit controls select the task reports instead of the legacy full-model task evaluation.
         callbacks_list (Sequence[tf.keras.callbacks.Callback] | None): Callbacks shared by
             active fit phases; None adds no caller callbacks. Defaults to ``None``.
         generative_callbacks_list (Sequence[tf.keras.callbacks.Callback] | None): Additional
@@ -1803,6 +1906,13 @@ def _run_continual_tasks(
             each task-end cutoff check. An observer with a checkpoint method can
             also receive single-pass joint and semantic validation measurements.
         joint_prefix: An authenticated two-task campaign request to capture or load task one's ordinary V1 fit.
+        evaluate_after_joint_training (bool): Evaluate the joint DiT classifier after its fit. Defaults to True.
+        evaluate_after_pretraining (bool): Evaluate an executed semantic pretraining stage. Defaults to True.
+        evaluate_after_modulation (bool): Evaluate after modulation acquisition. Defaults to True.
+        evaluate_after_consolidation (bool): Evaluate the retained consolidation state. Defaults to True.
+            Stage evaluations cover seen classes in the validation split during development and in the test
+            split during legacy, confirmation and benchmark runs. Details include one stage_evaluations
+            mapping per task. Disabled and skipped stages do not have a measurement.
         verbose (bool | int): Show training and replay progress, enabled metric values,
             task summaries and history plots. In ordinary runs it also supplies the
             default for replay_mean_image_std.
@@ -1815,6 +1925,11 @@ def _run_continual_tasks(
         result (list[float] | dict[str, object]): With return_details=False, the selected per-task
         accuracy trajectory. Otherwise a mapping containing accuracies,
         ordinary/validation/ensemble accuracy matrices, phase histories/evaluations,
+        and task_accuracy_evaluations. Each task maps its permitted splits to the enabled
+        raw_single_pass, ema_single_pass, raw_ensemble and ema_ensemble readouts.
+        Each readout gives the example-weighted accuracy and task_accuracies in learned-group order.
+        A disabled primary view yields unavailable accuracy, and unavailable groups are NaN.
+        Additional entries include
         resource/mechanistic diagnostics, original schedule, task seeds, continual metrics,
         trained classifier and generator references, run descriptor, and checkpoint
         paths/cursor. accuracy_matrix selects validation in development and test otherwise,
@@ -2101,6 +2216,10 @@ def _run_continual_tasks(
         if semantic_tensorboard_path is not None:
             semantic_trainer.trainer.tensorboard_path = Path(semantic_tensorboard_path)
     hybrid_v2 = semantic_trainer is not None and semantic_trainer.options.method == "hybrid_v2"
+    stage_evaluation_enabled = {
+        "joint": evaluate_after_joint_training, "pretrain": evaluate_after_pretraining, 
+        "acquisition": evaluate_after_modulation, "consolidation": evaluate_after_consolidation
+    }
     legacy_variation = bool(verbose) if semantic_trainer is None else mechanistic_metrics
     variation_flags = {
         "mean_image_std": legacy_variation if replay_mean_image_std is None else replay_mean_image_std, 
@@ -2846,15 +2965,6 @@ def _run_continual_tasks(
             "num_classes=None."
         )
 
-    # Ensemble accuracy requires the class predictions of a diffusion classifier.
-    if evaluate_ensemble_accuracy and not isinstance(
-        generative_model, DiffusionClassifier
-    ):
-        raise ValueError(
-            "evaluate_ensemble_accuracy requires a DiffusionClassifier "
-            "or DiffusionClassifierV2 generative_model."
-        )
-
     # Using the generator's classifier requires a classifier-bearing diffusion wrapper.
     if use_generative_model_classifier and not isinstance(
         generative_model, DiffusionClassifier
@@ -2864,6 +2974,18 @@ def _run_continual_tasks(
             "DiffusionClassifier."
         )
     use_diffusion_classifier = use_generative_model_classifier
+    readout_overrides = {
+        "raw_single_pass": evaluate_task_raw_single_pass, "ema_single_pass": evaluate_task_ema_single_pass, 
+        "raw_ensemble": evaluate_task_raw_ensemble, "ema_ensemble": evaluate_task_ema_ensemble
+    }
+    explicit_readouts = any(value is not None for value in readout_overrides.values())
+    ordinary_mode, ensemble_mode, task_modes = _task_readout_modes(
+        generative_model, use_diffusion_classifier, evaluate_ensemble_accuracy, ensemble_accuracy_kwargs, readout_overrides
+    )
+    primary_mode = ensemble_mode if use_ensemble_accuracy else ordinary_mode
+    # Native pruning consumes the primary validation matrix; an external stage owner computes its own objective.
+    if min_task_average_accuracy is not None and primary_mode not in task_modes:
+        raise ValueError(f"The task accuracy objective requires evaluate_task_{primary_mode}.")
     # Attached diffusion classifiers consume images instead of saved dense features.
     if use_diffusion_classifier:
         return_features = False
@@ -3290,7 +3412,7 @@ def _run_continual_tasks(
         replay_evaluator = GeneratedReplayEvaluator(
             evaluation_names, feature_extractor_path=replay_metric_feature_extractor_path, 
             classifier_path=replay_metric_classifier_path, max_samples=replay_metric_max_samples, 
-            tstr_epochs=replay_metric_tstr_epochs
+            tstr_epochs=replay_metric_tstr_epochs, tstr_model_kwargs=replay_tstr_model_kwargs
         )
 
     matched_current_counts = None
@@ -3487,6 +3609,11 @@ def _run_continual_tasks(
             "initial_teacher_runtime": initial_teacher_runtime
         }
     }
+    if explicit_readouts:  # Preserve older checkpoint identities for an unchanged evaluation policy.
+        run_descriptor["distillation_and_metrics"]["task_accuracy_modes"] = task_modes
+    # Nondefault reporting choices determine which stage records a resumed run can publish.
+    if not all(stage_evaluation_enabled.values()):
+        run_descriptor["distillation_and_metrics"]["evaluate_after_stage"] = dict(stage_evaluation_enabled)
     # Per-chunk seeds make a separate diffusion generation batch size part of recovery.
     if (use_generative_replay and isinstance(generative_model, DiffusionModel)
             and generation_batch_size != batch_size):
@@ -3506,7 +3633,12 @@ def _run_continual_tasks(
             metric_descriptor["classifier"] = _artifact_recovery_descriptor(replay_metric_classifier_path)
         # TSTR refits its probe for each measured pool.
         if replay_tstr:
-            metric_descriptor["tstr_epochs"] = replay_metric_tstr_epochs
+            # Retain legacy checkpoint fingerprints when the original probe is used.
+            if replay_tstr_model_kwargs is not None:
+                metric_descriptor["tstr_model_kwargs"] = _recovery_descriptor(replay_tstr_model_kwargs)
+            # Only the fallback epoch budget can influence probes with no explicit epoch setting.
+            if replay_tstr_model_kwargs is None or "epochs" not in replay_tstr_model_kwargs.get("training", {}):
+                metric_descriptor["tstr_epochs"] = replay_metric_tstr_epochs
         run_descriptor["replay"]["candidate_metrics"] = metric_descriptor
     # A separate dataset seed changes the real examples in the experiment.
     if dataset_seed is not None:
@@ -3852,6 +3984,96 @@ def _run_continual_tasks(
     phase_accuracy_observer = getattr(on_task_accuracy, "checkpoint", None) if min_task_average_accuracy is not None else None
     phase_event_observer = getattr(on_task_accuracy, "semantic_event", None)
 
+    def evaluate_completed_stage(phase: str) -> None:
+        """Record the selected task-end readouts before any later stage changes the model."""
+
+        _completed_stage_scores.clear()
+        # A later disabled stage still invalidates scores from earlier weights.
+        if not stage_evaluation_enabled[phase]:
+            return
+        split = "validation" if experiment_phase == "development" else "test"
+        inputs, labels, classifier_inputs = (
+            (x_val, y_val, classifier_x_val) if split == "validation" else (x_test, y_test, classifier_x_test)
+        )
+        scores = score_task_readouts(split, inputs, labels, classifier_inputs)
+        task_resource["stage_evaluations"][phase] = {"split": split, "num_examples": len(inputs), "readouts": scores}
+        _completed_stage_scores[split] = scores
+        # Detailed results remain available to quiet runs.
+        if verbose:
+            values = ", ".join(
+                f"{mode}={score['accuracy']:.2%}" for mode, score in scores.items()
+                if score["accuracy"] is not None and np.isfinite(score["accuracy"])
+            )
+            print(f"Task {task_index + 1} after {phase}, {split} ({len(inputs)} seen-class examples): "
+                  f"{values or 'accuracy unavailable'}", flush=True)
+
+    def score_task_readouts(
+        split: str, inputs: np.ndarray, labels: np.ndarray, classifier_inputs: np.ndarray, isolate_draws: bool = True
+    ) -> dict[str, dict[str, object]]:
+        """Score each enabled view once and aggregate the same predictions by example and learned group."""
+
+        scores = {}
+        learned = internal_task_groups[:task_index + 1]
+        if not task_modes:  # No inference, dataset construction or metrics when all readouts are disabled.
+            return scores
+        ids = _label_ids(labels)
+        counts = np.asarray([np.count_nonzero(np.isin(ids, group)) for group in learned])
+        report_seed = seed
+        if isolate_draws and report_seed is None:  # Unseeded training still needs paired, independent report streams.
+            report_seed = int(run_fingerprint[:8], 16) & 0x7fffffff
+        for mode in task_modes:
+            branch, kind = mode.split("_", 1)
+            row = [np.nan] * len(learned)
+            pooled = float("nan")
+            if classification_objective_defined and len(inputs):  # Singleton heads and missing splits have unavailable accuracy.
+                attached = use_diffusion_classifier or kind == "ensemble"
+                owner = generative_model if attached else new_model
+                network = owner.get_network(branch) if attached else owner
+                if kind == "ensemble":  # The ensemble owns its timestep subset and internal corruption policy.
+                    draw_seed = ensemble_accuracy_kwargs.get("seed")
+                    if draw_seed is None:  # Identical batches and seeds pair raw/EMA evaluation.
+                        draw_seed = derive_seed(report_seed, "ensemble", task_index, split)
+                    with _task_readout_random_streams(owner, network, draw_seed) if isolate_draws else nullcontext():
+                        row = _ensemble_accuracy_row(
+                            owner, inputs, labels, learned, len(learned), batch_size, 
+                            {**ensemble_accuracy_kwargs, "network_name": branch}, verbose=verbose, seed=draw_seed
+                        )
+                    present = counts > 0
+                    pooled = float(np.average(np.asarray(row)[present], weights=counts[present]))
+                else:  # Single-pass views retain the configured wrapper classifier corruption.
+                    draw_seed = derive_seed(report_seed, "task_end", task_index, split, "single_pass")
+                    with _task_readout_random_streams(owner, network, draw_seed) if isolate_draws else nullcontext():
+                        pooled, row = _ordinary_accuracy_row(
+                            owner, inputs if attached else classifier_inputs, labels, learned, len(learned), batch_size, attached, 
+                            network_name=branch if isolate_draws and attached and branch != owner.test_network_name else None, 
+                            verbose=semantic_batch_progress if attached else verbose
+                        )
+            scores[mode] = {"accuracy": pooled, "task_accuracies": row}
+        return scores
+
+    def collect_task_readouts() -> dict[str, dict]:
+        """Publish the completed task's selected views on permitted splits before returning to any owner."""
+
+        cohorts = {}
+        if experiment_phase != "development":  # Locked test examples become available only in test-enabled modes.
+            cohorts["test"] = (x_test, y_test, classifier_x_test)
+        if x_val is not None:  # Every available validation split receives the same requested views.
+            cohorts["validation"] = (x_val, y_val, classifier_x_val)
+        readouts = {}
+        for split, (inputs, labels, classifier_inputs) in cohorts.items():
+            scores = _completed_stage_scores.get(split) if explicit_readouts else None
+            if scores is None:  # A completed final stage can already have scored this exact state and split.
+                scores = score_task_readouts(split, inputs, labels, classifier_inputs, isolate_draws=explicit_readouts)
+            readouts[split] = scores
+        task_resource["accuracy_evaluations"] = readouts
+        if explicit_readouts and verbose:  # Staged and ordinary callers see the same pooled-example measurements.
+            print(f"\nTask {task_index + 1} complete  |  {selected_split.capitalize()} results")
+            for mode, values in readouts[selected_split].items():
+                score = values["accuracy"]
+                value = f"{score:.2%}" if np.isfinite(score) else "unavailable"
+                print(f"  {mode.replace('_', ' ')} accuracy (over seen examples)  {value}", flush=True)
+        return readouts
+
     def report_phase_accuracy(phase: str, epoch: int) -> None:
         """Report single-pass validation accuracy for the named phase and one-based epoch.
 
@@ -3906,6 +4128,7 @@ def _run_continual_tasks(
 
     for task_index in range(start_task_index, task_limit):
         _validate_recovery_identity()
+        _completed_stage_scores = {}
         fit_student_this_task = not hybrid_v2 or task_index == 0
         # Later v2 tasks consume ordinary replay only for labelled consolidation or requested diagnostics.
         use_replay_pool = (fit_student_this_task or mechanistic_metrics or measure_candidates or
@@ -4003,6 +4226,7 @@ def _run_continual_tasks(
         # Record buffered, generated, or absent replay according to the active source.
         task_resource = {
             "task_index": task_index, 
+            "stage_evaluations": {}, 
             "task_classes": list(original_task_groups[task_index]), 
             "optimizer_steps_per_epoch": optimizer_steps_per_epoch, 
             "replay": {
@@ -5137,6 +5361,10 @@ def _run_continual_tasks(
                 task_resource["seconds"]["generator_fit"] += prior_fit_seconds - (
                     fit_checkpoint.state["checkpoint_seconds"] - checkpoint_io_start)
 
+            # A split V2 generator fit is followed by a separate classifier fit.
+            if use_diffusion_classifier and generative_fit_method in ("fit", "fit_joint", "fit_progressively"):
+                evaluate_completed_stage("joint")
+
             # V2's attached classifier trains in a separate discriminator phase.
             if use_diffusion_classifier and not hybrid_v2 and isinstance(
                 generative_model, DiffusionClassifierV2
@@ -5254,6 +5482,7 @@ def _run_continual_tasks(
                         task_index + 1, phase, event
                     )
             try:
+                semantic_trainer.trainer.phase_end_callback = evaluate_completed_stage
                 semantic_record = semantic_trainer.run_session(
                     task_index, semantic_images, _label_ids(semantic_labels), 
                     generated_images=semantic_generated, generated_labels=semantic_generated_labels, 
@@ -5266,6 +5495,7 @@ def _run_continual_tasks(
                     semantic_trainer.trainer.phase_accuracy_callback = None
                 semantic_trainer.trainer.phase_validation = None
                 semantic_trainer.trainer.phase_event_callback = None
+                semantic_trainer.trainer.phase_end_callback = None
             # A resumable checkpoint must also carry the pool for its next scheduled task.
             replay_limit = len(internal_task_groups) if save_task_checkpoints else task_limit
             prepare_next_replay = semantic_replay and semantic_timing == "after_consolidation" and task_index + 1 < replay_limit
@@ -5281,8 +5511,11 @@ def _run_continual_tasks(
                 for phase in ("pretrain", "acquisition", "consolidation")
             }
 
-        # A staged trial scores its selected readout once, after completing this task.
+        selected_split = "validation" if experiment_phase == "development" else "test"
+        # A staged trial retains ownership of its objective and receives any explicit diagnostic views.
         if accuracy_stage is not None:
+            if explicit_readouts:  # Legacy stage owners receive their original resource ledger and evaluation path.
+                collect_task_readouts()
             eval_x, eval_y = (x_val, y_val) if experiment_phase == "development" else (x_test, y_test)
             return accuracy_stage.finish(
                 generative_model, eval_x, eval_y, internal_task_groups[:task_index + 1], rng, task_resource
@@ -5380,7 +5613,7 @@ def _run_continual_tasks(
             else generative_testset
         )
         # Report a generator phase only when both its history and evaluation dataset exist.
-        if generative_history is not None \
+        if not (explicit_readouts and isinstance(generative_model, DiffusionClassifier)) and generative_history is not None \
         and generative_evaluation_set is not None:
             generative_evaluations = _report_task_model(
                 generative_history, 
@@ -5395,7 +5628,7 @@ def _run_continual_tasks(
         classifier_evaluations = {}
         classifier_report_history = history or generative_history
         # Standalone classifiers report their own phase when a training history is available.
-        if not use_diffusion_classifier and classifier_report_history:
+        if not explicit_readouts and not use_diffusion_classifier and classifier_report_history:
             # Use validation data for development reporting and locked-test data otherwise.
             classifier_evaluations = _report_task_model(
                 classifier_report_history, 
@@ -5405,60 +5638,20 @@ def _run_continual_tasks(
                 split_name=evaluation_split_name
             )
 
-        # Both splits follow the same scoring path. Development never adds
-        # the locked test split. Task metrics are macro means of these rows;
-        # ordinary cumulative accuracy remains weighted by example count.
-        splits = []
-        # Only legacy and confirmation phases include locked-test accuracy scoring.
-        if experiment_phase != "development":
-            splits.append((
-                "test", x_test, y_test, classifier_x_test, 
-                ordinary_accuracy_matrix, ensemble_accuracy_matrix
-            ))
-        # Include validation accuracy scoring when the validation split exists.
-        if x_val is not None:
-            splits.append((
-                "validation", x_val, y_val, classifier_x_val, 
-                validation_accuracy_matrix, validation_ensemble_accuracy_matrix
-            ))
-
         acc, ensemble_acc = float("nan"), None
-        # Development selects validation accuracy as its trajectory; other phases select test
-        # accuracy.
-        selected_split = "validation" if experiment_phase == "development" else "test"
-        learned_groups = internal_task_groups[:task_index + 1]
-        for split, inputs, labels, classifier_inputs, matrix, ensemble_matrix in splits:
-            row = [np.nan] * len(internal_task_groups)
-            ordinary_acc = float("nan")
-            # A one-class softmax has trivial accuracy and zero CE gradient.
-            # Missing split rows likewise carry no accuracy observation.
-            if classification_objective_defined and len(inputs):
-                ordinary_acc, row = _ordinary_accuracy_row(
-                    generative_model if use_diffusion_classifier else new_model, 
-                    inputs if use_diffusion_classifier else classifier_inputs, labels, learned_groups, 
-                    len(internal_task_groups), batch_size, use_diffusion_classifier, 
-                    verbose=semantic_batch_progress if use_diffusion_classifier else verbose
-                )
-            matrix.append(row)
-
-            split_ensemble_acc = None
-            # Ensemble-enabled runs also build a task-group ensemble accuracy row.
-            if evaluate_ensemble_accuracy:
-                # Evaluate ensembles only for a nontrivial class vocabulary; singleton rows
-                # remain unavailable.
-                ensemble_row = _ensemble_accuracy_row(
-                    generative_model, inputs, labels, learned_groups, 
-                    len(internal_task_groups), batch_size, ensemble_accuracy_kwargs, 
-                    verbose=verbose, seed=derive_seed(seed, "ensemble", task_index, split)
-                ) if classification_objective_defined else [np.nan] * len(internal_task_groups)
-                ensemble_matrix.append(ensemble_row)
-                split_ensemble_acc = _observed_mean(ensemble_row[:task_index + 1])
-
-            # Only the phase-selected split supplies the public task accuracy trajectory.
-            if split == selected_split:
-                ensemble_acc = split_ensemble_acc
-                # Use ensemble accuracy when requested and ordinary accuracy otherwise.
-                acc = ensemble_acc if use_ensemble_accuracy else ordinary_acc
+        for split, scores in collect_task_readouts().items():
+            matrix, ensemble_matrix = (validation_accuracy_matrix, validation_ensemble_accuracy_matrix) \
+                if split == "validation" else (ordinary_accuracy_matrix, ensemble_accuracy_matrix)
+            missing = [np.nan] * (task_index + 1)
+            future = [np.nan] * (len(internal_task_groups) - task_index - 1)
+            ordinary = scores.get(ordinary_mode, {"accuracy": float("nan"), "task_accuracies": missing})
+            matrix.append(ordinary["task_accuracies"] + future)
+            ensemble = scores.get(ensemble_mode)
+            if ensemble is not None or evaluate_ensemble_accuracy:  # Preserve the width of the selected legacy matrix.
+                ensemble_matrix.append((ensemble["task_accuracies"] if ensemble is not None else missing) + future)
+            if split == selected_split:  # The primary trajectory retains its historical aggregation.
+                ensemble_acc = _observed_mean(ensemble["task_accuracies"]) if ensemble is not None else None
+                acc = _observed_mean(ensemble_matrix[-1]) if use_ensemble_accuracy else ordinary["accuracy"]
 
         # Use the validation matrix for the deployed readout and only the learned task columns.
         if min_task_average_accuracy is not None:
@@ -5599,13 +5792,12 @@ def _run_continual_tasks(
                 print(f"Saved semantic consolidation for task {task_index + 1}\n  Checkpoint  {checkpoint_path}", flush=True)
 
         # Verbose runs print the completed task's selected accuracy.
-        if verbose:
+        if verbose and not explicit_readouts:
             print(f"\nTask {task_index + 1} complete  |  {selected_split.capitalize()} results")
             ensemble_label = "Ensemble accuracy (mean across learned tasks)"
             primary_label = ensemble_label if use_ensemble_accuracy else "Accuracy over examples from learned classes"
             scores = [(primary_label, acc)]
-            # Show the optional ensemble alongside ordinary accuracy when it has its own score.
-            if ensemble_acc is not None and not use_ensemble_accuracy:
+            if ensemble_acc is not None and not use_ensemble_accuracy:  # The ordinary trajectory already has its own line.
                 scores.append((ensemble_label, ensemble_acc))
             for label, score in scores:
                 value = f"{score:.2%}" if np.isfinite(score) else "unavailable"
@@ -5656,7 +5848,9 @@ def _run_continual_tasks(
     if return_details:
         return {
             **task_state, 
+            "stage_evaluations": [resource.get("stage_evaluations", {}) for resource in task_resource_metrics], 
             "task_replay_metrics": task_replay_metrics, 
+            "task_accuracy_evaluations": [resource.get("accuracy_evaluations", {}) for resource in task_resource_metrics], 
             "replay_metrics_csv_path": replay_metrics_csv_path, 
             "class_order": class_order[:int(boundaries[task_limit])], 
             "task_classes": original_task_groups[:task_limit], 
@@ -5732,6 +5926,8 @@ def continually_learn(
         common main pipeline's evaluations mapping. Detailed results in either mode include
         task_replay_metrics, a list in task order. Each dictionary contains the enabled
         measurements for replay generated at that task. Tasks without measurements use {}.
+        task_accuracy_evaluations records the enabled ordinary and ensemble classifier
+        results per task and split, including example-weighted and per-group accuracies.
 
     Raises:
         ValueError: A supplied configuration selects a non-continual task. Other

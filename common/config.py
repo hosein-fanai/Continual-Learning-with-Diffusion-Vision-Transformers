@@ -2224,13 +2224,17 @@ class ContinuallyLearnConfig(KwargsMixin):
             Defaults to ``False``.
         replay_tstr (bool): Accuracy on held-out real data of a fresh classifier trained on generated candidates.
             Defaults to ``False``.
+        replay_tstr_model_kwargs (Mapping[str, object] | None): Model and fit settings for a fresh synthetic-only
+            CNN or DNN probe. Supply model_type, architecture_kwargs, dropout_rate, compile_args, and a
+            training mapping for epochs, batch_size, validation_split, early_stopping, preprocessing and
+            shuffling. Defaults to ``None``, which selects the original 128-unit MLP.
         replay_metric_feature_extractor_path (str | None): Optional saved Keras feature model on loader values. None selects ImageNet InceptionV3.
             Defaults to ``None``.
         replay_metric_classifier_path (str | None): Saved independent Keras classifier on loader values with original dataset-ID columns.
             Defaults to ``None``.
         replay_metric_max_samples (int): Maximum rows per population for the optional common.metrics evaluations.
             Defaults to ``512``.
-        replay_metric_tstr_epochs (int): Synthetic-only epochs for each fresh TSTR classifier.
+        replay_metric_tstr_epochs (int): Synthetic-only epochs unless replay_tstr_model_kwargs.training.epochs is set.
             Defaults to ``10``.
         replay_metrics_csv_path (str | None): Optional CSV destination for generated replay metrics. Overrides the default reporting.save_csv destination.
             Defaults to ``None``.
@@ -2271,6 +2275,22 @@ class ContinuallyLearnConfig(KwargsMixin):
             accuracy after each continual task. Set ``use_ensemble_accuracy`` to derive
             continual metrics from these scores; that flag also enables their evaluation.
             Defaults to ``False``.
+        evaluate_after_joint_training (bool): Evaluate the completed joint fit on the
+            experiment phase's held-out split. Defaults to True.
+        evaluate_after_pretraining (bool): Evaluate an executed semantic pretraining
+            stage. Defaults to True.
+        evaluate_after_modulation (bool): Evaluate an executed modulation acquisition
+            stage. Defaults to True.
+        evaluate_after_consolidation (bool): Evaluate the retained weights after an
+            executed consolidation stage. Defaults to True.
+        evaluate_task_raw_single_pass (bool | None): Select raw single-pass accuracy at task
+            and enabled stage boundaries. None follows the configured single-pass branch.
+        evaluate_task_ema_single_pass (bool | None): Select EMA single-pass accuracy.
+            None follows the configured single-pass branch.
+        evaluate_task_raw_ensemble (bool | None): Select raw timestep-ensemble accuracy.
+            None follows the existing ensemble flag and branch selection.
+        evaluate_task_ema_ensemble (bool | None): Select EMA timestep-ensemble accuracy.
+            None follows the existing ensemble flag and branch selection.
         ensemble_accuracy_kwargs (dict[str, object]): Options for
             DiffusionClassifier.evaluate_ensemble_accuracy/EnsembleAccuracy: max_t is an
             exclusive timestep horizon (default min(128, timesteps)); compute_type is
@@ -2345,6 +2365,7 @@ class ContinuallyLearnConfig(KwargsMixin):
     replay_recall: bool = field(default=False, kw_only=True)
     replay_conditional_label_consistency: bool = field(default=False, kw_only=True)
     replay_tstr: bool = field(default=False, kw_only=True)
+    replay_tstr_model_kwargs: Mapping[str, object] | None = field(default=None, kw_only=True)
     replay_metric_feature_extractor_path: str | None = field(default=None, kw_only=True)
     replay_metric_classifier_path: str | None = field(default=None, kw_only=True)
     replay_metric_max_samples: int = field(default=512, kw_only=True)
@@ -2361,6 +2382,14 @@ class ContinuallyLearnConfig(KwargsMixin):
     snapshot_network_name: str = "raw"
     use_ensemble_accuracy: bool = False
     evaluate_ensemble_accuracy: bool = False
+    evaluate_after_joint_training: bool = field(default=True, kw_only=True)
+    evaluate_after_pretraining: bool = field(default=True, kw_only=True)
+    evaluate_after_modulation: bool = field(default=True, kw_only=True)
+    evaluate_after_consolidation: bool = field(default=True, kw_only=True)
+    evaluate_task_raw_single_pass: bool | None = field(default=None, kw_only=True)
+    evaluate_task_ema_single_pass: bool | None = field(default=None, kw_only=True)
+    evaluate_task_raw_ensemble: bool | None = field(default=None, kw_only=True)
+    evaluate_task_ema_ensemble: bool | None = field(default=None, kw_only=True)
     ensemble_accuracy_kwargs: dict[str, object] = field(default_factory=dict)
     return_details: bool = False
     save_task_checkpoints: bool = False
