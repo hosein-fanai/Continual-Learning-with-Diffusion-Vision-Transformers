@@ -81,7 +81,35 @@ class DiffusionClassifier(DiffusionModel):
     teacher_training option schedules native continual teacher fitting on each
     task or only the first task. Built, compiled ordinary Keras classifier teachers
     instead use their own optimizer, loss and metrics for explicit fit_teacher calls.
+
+    The inherited ``evaluate`` method accepts per-call classifier loss and accuracy
+    coefficients, classifier and distillation test noising caps, timestep masks,
+    ensemble prediction and teacher scoring options. An explicitly zero
+    ``clf_loss_coef`` skips primary cross-entropy, while an explicitly zero accuracy
+    coefficient omits that head's accuracy. Omitting these overrides keeps the
+    ordinary diagnostics, including during validation inside ``fit``.
+    Passing ``barlow_loss_coef`` or ``clf_old_class_loss_weight`` to ``evaluate``
+    also applies that objective to validation. A temporary classifier specialist
+    uses inference mode with its existing vocabulary.
     """
+
+    _classifier_evaluation_options = (
+        "clf_loss_coef", "clf_distil_loss_coef", "clf_acc_coef", "ctr_acc_coef", "clf_distil_acc_coef", 
+        "clf_test_noisified_max_timesteps", "clf_train_noisy_input_type", "use_ensemble_loss_instead", 
+        "clf_distil_test_noisified_max_timesteps", "clf_distil_noisy_input_type", "clf_distil_type", 
+        "clf_distil_temperature", "clf_distil_scope", "teacher_classifier_from_logits", 
+        "previous_teacher_clf_loss_weight", "current_teacher_clf_loss_weight", "mask_by_t_threshold", "mask_t_percentage", 
+        "barlow_loss_coef", "clf_old_class_loss_weight", "classifier_teacher_network", "teacher_dynamic_classes"
+    )
+    _evaluation_state_names = DiffusionModel._evaluation_state_names + (
+        "use_clf_kl_loss", "use_clf_ctr_loss", "use_clf_distil_loss", "use_clf_distil_ctr_loss", 
+        "use_classifier_distil", "use_total_accuracy", "use_logits_instead", "filter_t_threshold", 
+        "_clf_test_cap_supplied", "_disabled_eval_clf_metrics", "ensemble_loss_fn", "_eval_barlow_tracker", 
+        "_eval_classifier_options", "classifier_teacher_class_ids", "classifier_teacher_task_class_ids"
+    )
+    _disabled_eval_clf_metrics = frozenset()
+    _eval_barlow_tracker = None
+    _eval_classifier_options = frozenset()
 
     def __init__(
         self, 
@@ -199,7 +227,7 @@ class DiffusionClassifier(DiffusionModel):
             clf_loss_coef (float): Scalar multiplier for classifier
                 cross-entropy, default ``8.6e-3``.
                 Defaults to ``0.0086``.
-            barlow_loss_coef (float): Optional training-only multiview Barlow
+            barlow_loss_coef (float): Optional multiview Barlow training
                 coefficient on clean, null-conditioned native RGB DiT classifier
                 features. Uses four views, scale 0.1 and redundancy weight 0.005,
                 without a new projector. It contributes to V1 joint training,
@@ -347,6 +375,7 @@ class DiffusionClassifier(DiffusionModel):
                                                 else int(self.clf_train_noisified_max_timesteps)
         self.clf_train_noisified_max_timesteps = self.timesteps if self.clf_train_noisified_max_timesteps == -1 \
                                                 else self.clf_train_noisified_max_timesteps
+        self._clf_test_cap_supplied = self.clf_test_noisified_max_timesteps is not None
         self.clf_test_noisified_max_timesteps = 0 if self.clf_test_noisified_max_timesteps is None \
                                                 else int(self.clf_test_noisified_max_timesteps)
         self.clf_test_noisified_max_timesteps = self.timesteps if self.clf_test_noisified_max_timesteps == -1 \
@@ -637,6 +666,74 @@ class DiffusionClassifier(DiffusionModel):
         # Ordinary primary-head classification keeps its probability API.
         else:
             self.use_logits_instead = {}
+
+    def _apply_evaluation_options(self, overrides: dict[str, object]) -> None:
+        """Resolve classifier caps, teacher targets, and diagnostics for the current evaluation."""
+
+        options = self._classifier_evaluation_options
+        # A temporary specialist uses inference mode and retains its own trainability and weights.
+        if "classifier_teacher_network" in overrides:
+            teacher = overrides["classifier_teacher_network"]
+            self._validate_classifier_teacher_candidate(teacher, "current", "classifier")
+            raw = teacher.network if isinstance(teacher, DiffusionModel) else teacher
+            if raw is not None:  # Keep the constructor's independent teacher-role and pixel-domain contracts.
+                if self.current_teacher_network is not None or any(  # Shared and duplicate teacher roles are ambiguous.
+                    raw is item for item in (self.network, self.ema_network, self.teacher_network, self.noise_teacher_network)
+                ):
+                    raise ValueError("classifier_teacher_network requires an independent specialist and no shared current teacher.")
+                if not callable(raw):  # All supported specialists expose a callable inference path.
+                    raise TypeError("classifier_teacher_network must be callable.")
+                preprocessing = (teacher.preprocess_type if isinstance(teacher, DiffusionModel) else
+                                 getattr(raw, "_diffusion_preprocess_type", self.preprocess_type))
+                if preprocessing != self.preprocess_type:  # Native diffusion teachers consume the student's pixel coordinates.
+                    raise ValueError("classifier_teacher_network preprocess_type must match the student.")
+            if raw is not self.classifier_teacher_network:  # A replacement must not inherit the previous specialist's columns.
+                object.__setattr__(self, "classifier_teacher_network", raw)
+                self.classifier_teacher_class_ids = self.classifier_teacher_task_class_ids = None
+                if isinstance(teacher, DiffusionModel) and teacher.seen_classes:  # Map wrapper-owned vocabulary before unwrapping.
+                    columns = [-1] * int(raw.num_classes)
+                    for label, column in teacher.seen_classes.items():
+                        columns[column] = self.seen_classes.get(label, -1) if self.network.dynamic_num_classes else int(label)
+                    self.classifier_teacher_class_ids = tuple(columns)
+        # Preserve constructor validation for explicit classifier inputs, objectives, and masks.
+        if overrides.keys() & set(options):
+            settings = {**self._init_config, **{key: getattr(self, key) for key in options}}
+            settings["kwargs"] = {"ctr_loss_coef": self.ctr_loss_coef}
+            # An omitted constructor cap and an explicit zero select different batch structures.
+            if "clf_test_noisified_max_timesteps" in overrides:
+                self._clf_test_cap_supplied = self.clf_test_noisified_max_timesteps is not None
+            if not self._clf_test_cap_supplied:  # Present the original optional-cap semantics to validation.
+                settings["clf_test_noisified_max_timesteps"] = None
+            self._check_clf_assertions(settings)
+            for key in ("clf_test_noisified_max_timesteps", "clf_distil_test_noisified_max_timesteps"):
+                # Interpret cap sentinels in the same way as construction.
+                if key in overrides:
+                    value = getattr(self, key)
+                    if value is not None:  # Both caps accept the full-horizon sentinel.
+                        setattr(self, key, self.timesteps if value == -1 else int(value))
+                    elif key == "clf_test_noisified_max_timesteps":  # An omitted student cap uses clean validation images.
+                        self.clf_test_noisified_max_timesteps = 0
+            # V2 discriminator and joint evaluation may restrict metrics to these timesteps.
+            if "mask_t_percentage" in overrides:
+                self.filter_t_threshold = tf.constant(ceil(self.mask_t_percentage / 100 * self.timesteps) - 1, dtype=tf.int32)
+            # An evaluation-only ensemble must stay outside the model's tracked training state.
+            if "use_ensemble_loss_instead" in overrides:
+                object.__setattr__(self, "ensemble_loss_fn", self._make_ensemble_loss())
+            self._eval_classifier_options = self._eval_classifier_options.union(overrides)
+            if "barlow_loss_coef" in overrides:  # Training and standalone evaluations keep independent Barlow state.
+                tracker = None
+                if self.barlow_loss_coef != 0. and getattr(self, "_test_part", None) != "generator":  # Classifier phases own the four views.
+                    validate_barlow_backbone(self)
+                    tracker = metrics.Mean(dtype=self.dtype_policy.variable_dtype, name="barlow_loss")
+                object.__setattr__(self, "_eval_barlow_tracker", tracker)
+            diagnostic_coefs = ("clf_loss_coef", "clf_acc_coef", "ctr_acc_coef", "clf_distil_acc_coef")
+            self._disabled_eval_clf_metrics = self._disabled_eval_clf_metrics.difference(overrides) | frozenset(
+                key for key in diagnostic_coefs if key in overrides and overrides[key] == 0.
+            )
+        super()._apply_evaluation_options(overrides)
+        # Classifier-teacher scores travel with mapped batches just like noise-teacher targets.
+        if self.use_classifier_distil:
+            self.map_preprocess = True
 
     def _require_student_classifier_logits(self) -> None:
         """Require both native classifier paths to expose same-pass logits.
@@ -1143,8 +1240,9 @@ class DiffusionClassifier(DiffusionModel):
                 # Ordinary classifiers receive the same external pixels used by fit_teacher.
                 teacher_images = self.postprocess(clean_images)
                 teacher_labels = teacher(teacher_images, training=False)
-            # Freeze layers a subclassed Keras teacher may have built on its first call.
-            teacher.trainable = False
+            # Freeze lazily created layers only in teachers attached for training.
+            if teacher is not self.classifier_teacher_network or "classifier_teacher_network" not in self._eval_classifier_options:
+                teacher.trainable = False
             # Dense floating scores are the only supported callable classifier output.
             if not tf.is_tensor(teacher_labels) or isinstance(
                 teacher_labels, (tf.RaggedTensor, tf.SparseTensor)
@@ -1209,19 +1307,14 @@ class DiffusionClassifier(DiffusionModel):
 
         Returns:
             enabled (bool): True when noisy classifier input is selected and that
-                phase has an explicit corruption cap in constructor configuration.
+                phase has an explicit corruption cap.
 
         Raises:
             This configuration predicate raises no explicit exceptions.
         """
 
-        name = "clf_train_noisified_max_timesteps" if training \
-            else "clf_test_noisified_max_timesteps"
-
-        return (
-            self.clf_train_noisy_input_type == "noisy"
-            and self._init_config[name] is not None
-        )
+        supplied = self._init_config["clf_train_noisified_max_timesteps"] is not None if training else self._clf_test_cap_supplied
+        return self.clf_train_noisy_input_type == "noisy" and supplied
 
     def _append_classifier_inputs(
         self, 
@@ -1579,6 +1672,13 @@ class DiffusionClassifier(DiffusionModel):
 
         return permutation < selected_count
 
+    def _make_ensemble_loss(self) -> EnsembleAccuracy | None:
+        """Create the four-timestep classifier ensemble when selected."""
+
+        return EnsembleAccuracy(
+            self, network_name="raw", max_t=4, seed=self.seed, dtype=self.dtype_policy.variable_dtype
+        ) if self.use_ensemble_loss_instead else None
+
     def _create_metrics(self) -> None:
         """Create classifier trackers while the wrapper is still unbuilt.
 
@@ -1596,13 +1696,7 @@ class DiffusionClassifier(DiffusionModel):
             ValueError: A configured Keras metric rejects its constructor options.
         """
 
-        self.ensemble_loss_fn = EnsembleAccuracy(
-            self, 
-            network_name="raw", 
-            max_t=4, 
-            seed=self.seed, 
-            dtype=self.dtype_policy.variable_dtype
-        ) if self.use_ensemble_loss_instead else None
+        self.ensemble_loss_fn = self._make_ensemble_loss()
 
         primary_accuracy_name = "cls_token_accuracy" if getattr(
             self.network, 
@@ -2565,6 +2659,7 @@ class DiffusionClassifier(DiffusionModel):
                 without resetting their values.
         """
 
+        barlow = self._eval_barlow_tracker if self._eval_barlow_tracker is not None else getattr(self, "barlow_loss_tracker", None)
         return [
             *super().metrics, 
             self.clf_loss_tracker, 
@@ -2577,7 +2672,7 @@ class DiffusionClassifier(DiffusionModel):
             self.accuracy_tracker, 
             self.clf_ctr_accuracy_tracker, 
             self.clf_distil_acc_tracker, 
-            *([self.barlow_loss_tracker] if self.barlow_loss_coef != 0. else []), 
+            *([barlow] if barlow is not None else []), 
             *([self._tmcl_joint_pretraining.metric] if getattr(self, "_tmcl_joint_pretraining", None) is not None else [])
         ]
 
@@ -4486,8 +4581,9 @@ class DiffusionClassifier(DiffusionModel):
                 Defaults to ``None``.
             x0 (tf.Tensor | None): Clean images required by ensemble loss.
                 Defaults to ``None``.
-            training (bool | None): Mode forwarded to ensemble prediction;
-                True also enables configured old-class CE weighting.
+            training (bool | None): Mode forwarded to ensemble prediction.
+                Training uses the configured old-class weight. Evaluation
+                applies the weight supplied to ``evaluate``.
                 Defaults to ``None``.
 
         Returns:
@@ -4509,6 +4605,9 @@ class DiffusionClassifier(DiffusionModel):
             )
 
         stable_dtype = tf.as_dtype(self.dtype_policy.variable_dtype)
+        # A zero evaluation override skips cross-entropy while retaining predictions for accuracy and KD.
+        if "clf_loss_coef" in self._disabled_eval_clf_metrics:
+            return tf.zeros((), dtype=stable_dtype), classes_pred
         stable_predictions = tf.cast(classes_pred, stable_dtype)
         clf_loss = tf.cast(
             self.scce_loss_fn(classes, stable_predictions), 
@@ -4519,7 +4618,8 @@ class DiffusionClassifier(DiffusionModel):
 
         # Previous-task support, rather than synthetic provenance or current specialists,
         # defines old classes independently of whether classifier KD is enabled.
-        if training is True and self.clf_old_class_loss_weight != 1. and self.teacher_network is not None:
+        if (training is True or "clf_old_class_loss_weight" in self._eval_classifier_options) \
+        and self.clf_old_class_loss_weight != 1. and self.teacher_network is not None:
             old_ids = getattr(self.teacher_network, "_diffusion_task_class_ids", None)
             # Reject ambiguous or incompatible previous-task output identities.
             if not isinstance(old_ids, (tuple, list)) or any(
@@ -5218,6 +5318,12 @@ class DiffusionClassifier(DiffusionModel):
             clf_ctr_loss * self.ctr_loss_coef + 
             clf_distil_loss * self.clf_distil_loss_coef
         )
+        # Standalone Barlow evaluation uses the selected network without advancing training's augmentation stream.
+        if training is False and self._eval_barlow_tracker is not None:
+            view_seed = tf.stack([tf.cast(self.seed or 0, tf.int32), tf.cast(self._eval_barlow_tracker.count, tf.int32)])
+            barlow = self.compute_barlow_loss(x0, network_name=self.test_network_name, seed=view_seed, training=False)
+            self._eval_barlow_tracker.update_state(barlow, sample_weight=tf.shape(x0)[0])
+            loss += tf.cast(self.barlow_loss_coef, stable_dtype) * tf.cast(barlow, stable_dtype)
 
         outputs = (
             loss, clf_loss, clf_kl_loss, 
@@ -5461,8 +5567,10 @@ class DiffusionClassifier(DiffusionModel):
         use_ctr_loss = self.use_clf_ctr_loss if use_ctr_loss is None else use_ctr_loss
         use_clf_distil_loss = self.use_clf_distil_loss if use_clf_distil_loss is None \
                             else use_clf_distil_loss
-        use_total_loss = use_kl_loss or use_ctr_loss or use_clf_distil_loss \
-                        if use_total_loss is None else use_total_loss
+        # A standalone classifier evaluation reports the weighted total when its primary coefficient is overridden.
+        if use_total_loss is None:
+            use_total_loss = (use_kl_loss or use_ctr_loss or use_clf_distil_loss or self._eval_barlow_tracker is not None or
+                              "clf_loss_coef" in self._eval_classifier_options)
 
         stable_dtype = tf.as_dtype(self.dtype_policy.variable_dtype)
         batch_weight = tf.cast(tf.shape(classes)[0], stable_dtype)
@@ -5499,20 +5607,13 @@ class DiffusionClassifier(DiffusionModel):
                     tf.zeros_like(distil_classes)
                 ], axis=-1)
 
-        self.clf_loss_tracker.update_state(
-            clf_loss, 
-            sample_weight=selected_weight
-        )
-        # Static batch shapes keep XLA metric counts correct for partial allocations.
-        self.accuracy_tracker.update_state(
-            classes, 
-            classes_pred, 
-            sample_weight=tf.cast(clf_acc_mask, stable_dtype)
-        )
-
         results = {}
 
-        # Update total loss only when the caller enabled that tracker.
+        # Show the four-view loss when this evaluation requested it.
+        if self._eval_barlow_tracker is not None:
+            results["barlow_loss"] = self._eval_barlow_tracker.result()
+
+        # The joint step already tracks its combined total in the diffusion branch.
         if use_total_loss:
             require(
                 total_loss is not None, 
@@ -5528,10 +5629,10 @@ class DiffusionClassifier(DiffusionModel):
                 self.total_loss_tracker.result()
             })
 
-        results.update({
-            self.clf_loss_tracker.name: 
-            self.clf_loss_tracker.result()
-        })
+        # Explicit zero call overrides omit the corresponding primary diagnostic.
+        if "clf_loss_coef" not in self._disabled_eval_clf_metrics:
+            self.clf_loss_tracker.update_state(clf_loss, sample_weight=selected_weight)
+            results[self.clf_loss_tracker.name] = self.clf_loss_tracker.result()
 
         # Update classifier KL loss only when its objective is active.
         if use_kl_loss:
@@ -5566,13 +5667,13 @@ class DiffusionClassifier(DiffusionModel):
                 self.clf_ctr_loss_tracker.result()
             })
 
-        results.update({
-            self.accuracy_tracker.name: 
-            self.accuracy_tracker.result()
-        })
+        # Static batch shapes keep XLA metric counts correct for partial allocations.
+        if "clf_acc_coef" not in self._disabled_eval_clf_metrics:
+            self.accuracy_tracker.update_state(classes, classes_pred, sample_weight=tf.cast(clf_acc_mask, stable_dtype))
+            results[self.accuracy_tracker.name] = self.accuracy_tracker.result()
 
         # Track classifier token accuracy alongside its active loss.
-        if use_ctr_loss:
+        if use_ctr_loss and "ctr_acc_coef" not in self._disabled_eval_clf_metrics:
             self.clf_ctr_accuracy_tracker.update_state(
                 classes, 
                 clf_ctr_preds, 
@@ -5632,18 +5733,13 @@ class DiffusionClassifier(DiffusionModel):
                 clf_distil_loss, 
                 sample_weight=clf_distil_selected_weight
             )
-            self.clf_distil_acc_tracker.update_state(
-                classes, 
-                distil_classes, 
-                sample_weight=tf.cast(clf_distil_acc_mask, stable_dtype)
-            )
-
-            results.update({
-                self.clf_distil_loss_tracker.name: 
-                self.clf_distil_loss_tracker.result(), 
-                self.clf_distil_acc_tracker.name: 
-                self.clf_distil_acc_tracker.result()
-            })
+            results[self.clf_distil_loss_tracker.name] = self.clf_distil_loss_tracker.result()
+            # Distillation loss and accuracy can be requested independently for evaluation.
+            if "clf_distil_acc_coef" not in self._disabled_eval_clf_metrics:
+                self.clf_distil_acc_tracker.update_state(
+                    classes, distil_classes, sample_weight=tf.cast(clf_distil_acc_mask, stable_dtype)
+                )
+                results[self.clf_distil_acc_tracker.name] = self.clf_distil_acc_tracker.result()
 
         # The dual total is the weighted sum of independently normalized teacher populations.
         if use_clf_distil_loss and self._uses_mapped_classifier_teachers():

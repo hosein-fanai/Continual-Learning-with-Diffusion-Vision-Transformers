@@ -31,11 +31,11 @@ under a heading for each active phase (Pre-training, Modulation acquisition or
 Consolidation), with its task and planned epoch and update counts. Generated replay
 reports its batches and reverse-diffusion steps. Standalone runs also report
 frozen readout progress. Use `false` for quiet execution.
-Enable `training.tensorboard` independently to monitor the phase losses. Each
-phase uses one Keras fit epoch spanning its updates. Its native epoch summary
-aggregates the updates that actually ran. A *semantic epoch* is a separate
-unit used for scheduling and validation, with `ceil(current_examples /
-batch_size)` updates. Use `help(TMCLSettings)` for the default and effect of
+Each semantic epoch shows its own Keras progress and mean losses over
+`ceil(current_examples / batch_size)` updates. On epochs checked by semantic
+early stopping, the summary also shows validation accuracy and the available
+validation noise loss. Enable `training.tensorboard` to record these metrics
+independently of console output. Use `help(TMCLSettings)` for the default and effect of
 each constructor argument, including loss weights, learning-rate floors,
 block selections, and early stopping.
 

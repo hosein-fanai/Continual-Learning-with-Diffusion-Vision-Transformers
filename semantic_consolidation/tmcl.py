@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import tensorflow as tf
 
+from common.callbacks.lr_logger import LrLogger
 from common.dataloader import get_dataset
 from common.recovery import (
     capture_rng_state, fingerprint_state, load_task_checkpoint, 
@@ -24,7 +25,7 @@ from common.recovery import (
 )
 from common.runtime import derive_seed
 from common.study_artifacts import source_files
-from common.trainer import train_model
+from common.trainer import _fit_with_callback_cleanup
 from semantic_consolidation.augmentation import native_image_shape
 from semantic_consolidation.tmcl_adapter import TMCLDiTAdapter
 from semantic_consolidation.tmcl_config import TMCLSettings
@@ -80,7 +81,7 @@ class TMCLTrainer:
     model coordinates; call ``wrapper.preprocess`` on raw pixels first.
     A supplied ``tensorboard_path`` receives the native Keras epoch metrics
     for each executed task and phase, independently of console verbosity.
-    Each phase fit spans one Keras epoch, so its metrics aggregate all updates.
+    Each semantic epoch is one Keras epoch with its own progress and mean losses.
     An optional runtime ``phase_accuracy_callback(phase, epoch)`` observes each
     completed representation epoch and the last frozen-network acquisition epoch.
     """
@@ -317,11 +318,12 @@ class TMCLTrainer:
             phase.si_optimizer = self.si_optimizer
         initial_iterations = int(optimizer.iterations.numpy())
         phase.compile(optimizer=optimizer, run_eagerly=True)
+        epochs = steps // epoch_steps
         ticks = get_dataset(
-            np.arange(steps, dtype="int32"), batch_size=1, 
+            np.arange(epoch_steps, dtype="int32"), batch_size=1, 
             shuffle_buffer=0, drop_remainder=False, prefetch=False
         )
-        phase_callbacks = [_PhaseRate(rate, schedule_offset)]
+        phase_callbacks = [_PhaseRate(rate, schedule_offset), LrLogger()]
         guard = None
         # Only representation updates can change the native classifier or denoiser.
         if self.settings.early_stopping_patience and not acquisition:
@@ -339,30 +341,23 @@ class TMCLTrainer:
             phase_callbacks.append(guard)
         # A competitive search can observe complete epochs inside this single phase fit.
         if self.phase_accuracy_callback is not None and guard is None:
-            def report_epoch(batch: int, logs: dict | None = None) -> None:
-                """Evaluate the native classifier only after a complete semantic epoch.
+            def report_epoch(epoch: int, logs: dict | None = None) -> None:
+                """Publish the one-based semantic epoch to the classifier observer."""
 
-                Use the zero-based batch index to publish completed semantic epochs. Keras
-                supplies optional logs.
-                """
-
-                completed = batch + 1
+                completed = epoch + 1
                 # Acquisition trains gates while the deployed network stays frozen.
-                if completed % epoch_steps == 0 and (not acquisition or completed == steps):
-                    self.phase_accuracy_callback(phase.phase, completed // epoch_steps)
+                if not acquisition or completed == epochs:
+                    self.phase_accuracy_callback(phase.phase, completed)
 
-            phase_callbacks.append(tf.keras.callbacks.LambdaCallback(on_train_batch_end=report_epoch))
-        # Native epoch summaries aggregate each phase fit without adding batch-level logging.
+            phase_callbacks.append(tf.keras.callbacks.LambdaCallback(on_epoch_end=report_epoch))
+        # TensorBoard records the same epoch summaries as the console.
         if self.tensorboard_path is not None:
             directory = Path(self.tensorboard_path) / f"task-{len(self.records) + 1:04d}" / phase.phase
             phase_callbacks.append(tf.keras.callbacks.TensorBoard(log_dir=str(directory), write_graph=False))
         started = time.perf_counter()
-        history = train_model(
-            None, phase, ticks, save_config_=False, 
-            extra_callbacks=phase_callbacks, epochs=1, results_path=None, 
-            show_images=True, save_gifs=False, report_every_epoch=False, 
-            save_weights=False, use_tensorboard=False, verbose=verbose
-        )
+        history = _fit_with_callback_cleanup(
+            phase, x=ticks, epochs=epochs, callbacks=phase_callbacks, verbose=verbose
+        ).history
         updates = (sum(int(value.iterations.numpy()) for value in phase.gate_optimizers.values())
                    if acquisition else int(optimizer.iterations.numpy()) - initial_iterations)
         # A skipped or incomplete optimizer update invalidates the declared budget.

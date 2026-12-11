@@ -237,7 +237,7 @@ def modulation_decay_vector(bank: object, start: float, end: float) -> tf.Tensor
 
 
 class TMCLPhase(tf.keras.Model):
-    """One eager phase driven by step IDs through ``common.trainer.train_model``.
+    """One eager phase driven by step IDs during a Keras fit.
 
     ``images`` contains clean images in native model coordinates. Pretraining
     and acquisition use current-session images only; consolidation may append

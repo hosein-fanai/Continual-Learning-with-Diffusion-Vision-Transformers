@@ -185,23 +185,29 @@ class PhaseEarlyStopping(tf.keras.callbacks.Callback):
 
         self._record("entry", 0, self.measure())
 
-    def on_train_batch_end(self, batch: int, logs: dict | None = None) -> None:
+    def on_epoch_end(self, epoch: int, logs: dict | None = None) -> None:
         """Measure trained checkpoints and apply patience at each scheduled check.
 
-        batch is the zero-based update index. Optional Keras logs do not determine the
-        selected score. A nonfinite measured accuracy raises ValueError.
+        epoch is the zero-based Keras epoch. Add measured validation accuracy and
+        available noise loss to the epoch logs. Nonfinite accuracy raises ValueError.
         """
 
-        completed = batch + 1
-        epoch, remainder = divmod(completed, self.epoch_steps)
+        epoch += 1
+        completed = epoch * self.epoch_steps
         # Always include the final epoch even if it is between the scheduled checks.
-        if remainder or (epoch % self.interval and completed != self.total_steps):
+        if epoch % self.interval and completed != self.total_steps:
             return
         metrics = self.measure()
         accuracy = metrics["accuracy"]
         # Invalid classification results cannot be treated as ordinary accuracy observations.
         if not np.isfinite(accuracy):
             raise ValueError("Semantic early stopping needs finite trained validation accuracy.")
+        # Keras shares this mapping with the progress bar, History and TensorBoard.
+        if logs is not None:
+            logs["val_accuracy"] = accuracy
+            # Some validation probes supply classifier accuracy alone.
+            if metrics.get("noise_loss") is not None:
+                logs["val_noise_loss"] = metrics["noise_loss"]
         self._record("epoch", epoch, metrics)
         # Preserve every strict accuracy improvement, including those smaller than min_delta.
         if accuracy > self.best_accuracy:

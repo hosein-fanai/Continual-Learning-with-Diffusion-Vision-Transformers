@@ -121,6 +121,16 @@ class DiffusionModel(ArgumentSaverModel):
         _current_resolution (int): Active square image width, initially image_size.
     """
 
+    _classifier_evaluation_options = ()
+    _evaluation_noise_enabled = None
+    _evaluation_loss_fn = None
+    _evaluation_state_names = (
+        "use_image_loss", "use_fid_loss", "use_kid_loss", "use_noise_distil_loss", "use_kl_loss", "use_ctr_loss", 
+        "_train_image_metrics", "_test_image_metrics", "_image_evaluator", "_image_metric_trackers", 
+        "noise_loss_tracker", "_evaluation_noise_enabled", "_evaluation_loss_fn", "map_preprocess", 
+        "supports_jit", "jit_compile", "schedules"
+    )
+
     def __init__(
         self, 
         network: ArgumentSaverModel, 
@@ -501,9 +511,6 @@ class DiffusionModel(ArgumentSaverModel):
             self.noise_distil_loss_coef, 
             dtype=stable_dtype
         )
-        self.use_image_loss = bool(self.image_loss_coef > 0.)
-        self.use_fid_loss = bool(self.fid_loss_coef > 0.)
-        self.use_kid_loss = bool(self.kid_loss_coef > 0.)
         self.train_noisified_max_timesteps = 0 if self.train_noisified_max_timesteps is None \
                                             else self.train_noisified_max_timesteps
         self.train_noisified_max_timesteps = self.timesteps if self.train_noisified_max_timesteps == -1 \
@@ -523,24 +530,8 @@ class DiffusionModel(ArgumentSaverModel):
             )
             for name in ("timesteps", "noise", "cfg", "sampling")
         }
-        self._train_image_metrics = tuple(name for name, enabled in (
-            ("fid", self.use_fid_loss), 
-            ("kid", self.use_kid_loss)
-        ) if enabled)
-        self._test_image_metrics = tuple(name for name, enabled in (
-            ("fid", self.use_fid_loss or self.force_test_fid), 
-            ("kid", self.use_kid_loss or self.force_test_kid), 
-            ("precision", self.use_test_precision), 
-            ("recall", self.use_test_recall), 
-            ("conditional_label_consistency", self.use_test_conditional_label_consistency), 
-            ("tstr", self.use_test_tstr)
-        ) if enabled)
-        self._image_evaluator = ReconstructionImageMetrics(
-            self._test_image_metrics, 
-            self.image_metric_feature_extractor_path, 
-            self.image_metric_classifier_path, 
-            self.tstr_classifier_path
-        ) if self._test_image_metrics else None
+        self._select_image_metrics()
+        self._image_evaluator = self._make_image_evaluator()
         self._preprocess_training = None
         self._map_preprocess_without_teacher = bool(self.map_preprocess)
 
@@ -1389,6 +1380,37 @@ class DiffusionModel(ArgumentSaverModel):
             sample_weight_by_batch=sample_weight_by_batch
         )
 
+    def _select_image_metrics(self) -> None:
+        """Select training objectives and validation measurements from the active settings."""
+
+        self.use_image_loss = bool(self.image_loss_coef > 0.)
+        self.use_fid_loss = bool(self.fid_loss_coef > 0.)
+        self.use_kid_loss = bool(self.kid_loss_coef > 0.)
+        self._train_image_metrics = tuple(name for name, enabled in (
+            ("fid", self.use_fid_loss), ("kid", self.use_kid_loss)
+        ) if enabled)
+        self._test_image_metrics = tuple(name for name, enabled in (
+            ("fid", self.use_fid_loss or self.force_test_fid), ("kid", self.use_kid_loss or self.force_test_kid), 
+            ("precision", self.use_test_precision), ("recall", self.use_test_recall), 
+            ("conditional_label_consistency", self.use_test_conditional_label_consistency), ("tstr", self.use_test_tstr)
+        ) if enabled)
+
+    def _make_image_evaluator(self) -> ReconstructionImageMetrics | None:
+        """Load the frozen models needed by the selected reconstruction metrics."""
+
+        return ReconstructionImageMetrics(
+            self._test_image_metrics, self.image_metric_feature_extractor_path, 
+            self.image_metric_classifier_path, self.tstr_classifier_path
+        ) if self._test_image_metrics else None
+
+    def _make_image_trackers(self) -> dict[str, metrics.Mean]:
+        """Create a running mean for each selected reconstruction metric."""
+
+        return {
+            key: metrics.Mean(dtype=self.dtype_policy.variable_dtype, name=f"{key}_loss" if key in ("fid", "kid") else key)
+            for key in self._test_image_metrics
+        }
+
     def _create_metrics(self) -> None:
         """Allocate diffusion loss/accuracy trackers before the wrapper is built.
 
@@ -1443,13 +1465,7 @@ class DiffusionModel(ArgumentSaverModel):
             dtype=stable_dtype, 
             name="image_loss"
         )
-        self._image_metric_trackers = {
-            key: metrics.Mean(
-                dtype=stable_dtype, 
-                name=f"{key}_loss" if key in ("fid", "kid") else key
-            )
-            for key in self._test_image_metrics
-        }
+        self._image_metric_trackers = self._make_image_trackers()
         self.kl_loss_tracker = metrics.Mean(
             dtype=stable_dtype, 
             name="kl_loss"
@@ -2734,13 +2750,7 @@ class DiffusionModel(ArgumentSaverModel):
                 )
                 self._check_teacher_optimizer(kwargs.get("optimizer"), teacher)
 
-        evaluation_loss_types = {"mse": losses.MeanSquaredError, "mae": losses.MeanAbsoluteError}
-        # The independent evaluation contract supports native scalar reconstruction losses.
-        if evaluation_loss is not None and evaluation_loss not in evaluation_loss_types:
-            raise ValueError("evaluation_loss must be 'mse', 'mae', or None.")
-        self._evaluation_loss_fn = evaluation_loss_types[evaluation_loss](
-            dtype=self.dtype_policy.variable_dtype
-        ) if evaluation_loss is not None else None
+        self._evaluation_loss_fn = self._make_evaluation_loss(evaluation_loss)
         self._requested_jit_compile = kwargs.get("jit_compile", "auto")
         self._refresh_jit_support()
         super().compile(loss=loss, **kwargs)
@@ -2859,6 +2869,55 @@ class DiffusionModel(ArgumentSaverModel):
                 prev_t_max
             )
 
+    def _make_evaluation_loss(self, evaluation_loss: str | None) -> losses.Loss | None:
+        """Resolve the same optional reconstruction loss for compilation and one-off evaluation."""
+
+        loss_types = {"mse": losses.MeanSquaredError, "mae": losses.MeanAbsoluteError}
+        # None delegates to the training loss selected by compile.
+        if evaluation_loss is None:
+            return None
+        # Only the two supported pixel/noise evaluation reductions have defined units here.
+        if evaluation_loss not in loss_types:
+            raise ValueError("evaluation_loss must be 'mse', 'mae', or None.")
+        return loss_types[evaluation_loss](dtype=self.dtype_policy.variable_dtype)
+
+    def _apply_evaluation_options(self, overrides: dict[str, object]) -> None:
+        """Update derived state after installing the settings for one evaluate call."""
+
+        previous_names = self._test_image_metrics
+        self._select_image_metrics()
+        self._refresh_loss_flags()
+        # Explicit zero disables the primary diagnostic for this call.
+        if "noise_loss_coef" in overrides:
+            self._evaluation_noise_enabled = bool(self.noise_loss_coef > 0.)
+        # Split reporting uses a distinct aggregate tracker name.
+        if "show_separate_noise_losses" in overrides:
+            tracker_name = "total_noise_loss" if self.show_separate_noise_losses else "noise_loss"
+            object.__setattr__(self, "noise_loss_tracker", metrics.Mean(dtype=self.dtype_policy.variable_dtype, name=tracker_name))
+        # Temporary Keras metrics belong to this evaluation, outside the built model's tracked weight tree.
+        if previous_names != self._test_image_metrics:
+            object.__setattr__(self, "_image_metric_trackers", self._make_image_trackers())
+        changed_paths = overrides.keys() & {"image_metric_feature_extractor_path", "image_metric_classifier_path", "tstr_classifier_path"}
+        # An evaluation with no image probes needs no auxiliary model.
+        if not self._test_image_metrics:
+            self._image_evaluator = None
+        # A subset of the configured scores can share the already loaded frozen models.
+        elif changed_paths or self._image_evaluator is None or not self._image_evaluator.names.issuperset(self._test_image_metrics):
+            self._image_evaluator = self._make_image_evaluator()
+        # The loss object is local to this evaluation and never enters the training compile config.
+        if "evaluation_loss" in overrides:
+            object.__setattr__(self, "_evaluation_loss_fn", self._make_evaluation_loss(overrides["evaluation_loss"]))
+        # A changed forward-noising law also applies to sampling from evaluation callbacks.
+        if "scheduler_name" in overrides or "modify_first_t" in overrides:
+            object.__setattr__(self, "schedules", self._make_schedule_tensors(self.scheduler_name, self.timesteps))
+        # Teacher targets must be prepared together with the noisy student inputs.
+        if self.use_noise_distil_loss:
+            self.map_preprocess = True
+        self._refresh_jit_support()
+        # In particular, a temporary feature extractor may require non-XLA TensorFlow operations.
+        if not self.supports_jit:
+            self.jit_compile = False
+
     def evaluate(
         self, 
         x: object | None = None, 
@@ -2886,7 +2945,11 @@ class DiffusionModel(ArgumentSaverModel):
                 With ``use_ema=False``, ``"ema"`` resolves to the raw network.
                 None inherits ``test_network_name``, including validation in fit.
                 Defaults to ``None``.
-            **kwargs (object): Forwarded to ``tf.keras.Model.evaluate``.  Standard keys
+            **kwargs (object): Per-call constructor settings include loss coefficients, test guidance,
+                sampling steps and eta, noising bounds, force_test_* and use_test_* metrics, evaluator
+                paths, teacher weights, preprocessing, schedule and loss selectors. evaluation_loss
+                accepts "mse", "mae" or None to use the compiled training loss. Omitted settings
+                inherit the configured values. Other keys go to tf.keras.Model.evaluate. Standard keys
                 include ``batch_size``, ``verbose``, ``sample_weight``, ``steps``,
                 ``callbacks``, and ``return_dict``.
 
@@ -2902,57 +2965,69 @@ class DiffusionModel(ArgumentSaverModel):
                 restored in the finally block.
         """
 
-        # Validation inside fit temporarily changes bounds, whose setter clears
-        # cached functions. Keep the active fit trace for the restored train
-        # bounds: Keras does not rebuild it between validation and the next epoch.
-        # Omitted selectors inherit the configured evaluation branch.
-        network_name = self.test_network_name if network_name is None else network_name
-
-        prev_train_function = self.train_function
-        prev_t_min = self._active_min_timestep
-        prev_t_max = self._active_max_timestep
-        self.set_timestep_bounds(
-            self.test_noisified_min_timesteps, 
-            self.test_noisified_max_timesteps
+        aliases = {
+            "use_tstr_accuracy": "use_test_tstr", "use_test_conditioonal_label_consistency": "use_test_conditional_label_consistency"
+        }
+        for alias, canonical in aliases.items():
+            # Either spelling selects the same switch.
+            if alias in kwargs:
+                value = kwargs.pop(alias)
+                if canonical in kwargs and kwargs[canonical] != value:  # Both spellings must agree.
+                    raise ValueError(f"{alias} and {canonical} disagree.")
+                kwargs[canonical] = value
+        # The existing third positional argument also accepts its constructor spelling.
+        if network_name is not None:
+            if kwargs.get("test_network_name", network_name) != network_name:  # Both selectors must identify one predictor.
+                raise ValueError("network_name and test_network_name disagree.")
+            kwargs["test_network_name"] = network_name
+        # Asking for the configured network reuses the ordinary evaluation trace.
+        if kwargs.get("test_network_name") in (None, self.test_network_name):
+            kwargs.pop("test_network_name", None)
+        option_names = (
+            "test_network_name", "test_cfg_scale", "test_steps", "test_eta", "test_noisified_min_timesteps", 
+            "test_noisified_max_timesteps", "noise_loss_coef", "noise_distil_loss_coef", "image_loss_coef", 
+            "fid_loss_coef", "kid_loss_coef", "kl_loss_coef", "ctr_loss_coef", "kl_train_type", "ctr_train_type", 
+            "force_test_image_loss", "force_test_fid", "force_test_kid", "use_test_precision", "use_test_recall", 
+            "use_test_conditional_label_consistency", "use_test_tstr", "image_metric_feature_extractor_path", 
+            "image_metric_classifier_path", "tstr_classifier_path", "show_separate_noise_losses", "evaluation_loss", 
+            "previous_teacher_noise_loss_weight", "current_teacher_noise_loss_weight", "dual_teacher_scope", 
+            "preprocess_type", "map_preprocess", "map_num_parallel_calls", "resize_method", "resize_antialias", 
+            "scheduler_name", "modify_first_t", *self._classifier_evaluation_options
         )
-
-        prev_test_network_name = self.test_network_name
-        # Rebuild the test function when evaluation switches network variants.
-        if network_name != self.test_network_name:
-            self.test_network_name = network_name
-            self.test_function = None
-
+        overrides = {key: kwargs.pop(key) for key in option_names if key in kwargs}
+        state_names = ("_active_min_timestep", "_active_max_timestep", "_preprocess_training", "train_function", "predict_function")
+        # Save both configured attributes and any values derived from the temporary settings.
+        if overrides:
+            state_names += self._evaluation_state_names + tuple(key for key in overrides if key != "evaluation_loss")
+        previous = {key: getattr(self, key) for key in state_names}
+        previous_test_function = self.test_function
+        bounds = (self._active_min_timestep, self._active_max_timestep)
+        restore_trace = bool(overrides)
         try:
-            # Prepare evaluation batches in the CPU input pipeline on request.
-            if self.map_preprocess:
-                # Keras calls this override for validation inside ``fit``. Its
-                # validation dataset was already prepared above, so do not map
-                # the resulting seven/eight-tensor element a second time.
-                already_prepared = self._is_prepared_dataset_spec(
-                    x.element_spec
-                )
-                # Map only raw two-tensor image/label dataset elements.
-                if not already_prepared:
-                    self._preprocess_training = False
-                    x = x.map(
-                        self.prep_inputs_map, 
-                        num_parallel_calls=self.map_num_parallel_calls
-                    )
-                    self._preprocess_training = None
-
+            # Keras traces Python configuration, so a temporary call needs its own test function.
+            if overrides:
+                for key, value in overrides.items():
+                    # Loss and classifier teacher installation need their own setup in the hook.
+                    if key not in ("evaluation_loss", "classifier_teacher_network"):
+                        original = previous[key]
+                        object.__setattr__(self, key, tf.convert_to_tensor(value, dtype=original.dtype) if tf.is_tensor(original) else value)
+                with self.distribute_strategy.scope():
+                    self._apply_evaluation_options(overrides)
+                self.test_function = None
+            self.set_timestep_bounds(self.test_noisified_min_timesteps, self.test_noisified_max_timesteps)
+            restore_trace = restore_trace or bounds != (self._active_min_timestep, self._active_max_timestep)
+            # Fit already maps its validation dataset. Raw array pairs are prepared in test_step.
+            if self.map_preprocess and isinstance(x, tf.data.Dataset) and not self._is_prepared_dataset_spec(x.element_spec):
+                self._preprocess_training = False
+                x = x.map(self.prep_inputs_map, num_parallel_calls=self.map_num_parallel_calls)
+                self._preprocess_training = None
             return super().evaluate(x=x, y=y, **kwargs)
         finally:
-            self._preprocess_training = None
-            self.set_timestep_bounds(
-                prev_t_min, 
-                prev_t_max
-            )
-
-            # Restore the prior test network and invalidate the temporary trace.
-            if prev_test_network_name != self.test_network_name:
-                self.test_network_name = prev_test_network_name
-                self.test_function = None
-            self.train_function = prev_train_function
+            # Restore the original validated bounds together with the functions traced against them.
+            for key, value in previous.items():
+                object.__setattr__(self, key, value)
+            if restore_trace:  # An ordinary call with unchanged settings can reuse its freshly built graph.
+                self.test_function = previous_test_function
 
     def summary(self, **kwargs: object) -> None:
         """Print/return the raw network's Keras model summary.
@@ -4711,6 +4786,14 @@ class DiffusionModel(ArgumentSaverModel):
                         else scheduler_name
         timesteps = self.timesteps if timesteps is None else int(timesteps)
 
+        self.schedules = self._make_schedule_tensors(scheduler_name, timesteps)
+        self.scheduler_name = scheduler_name
+        self.timesteps = timesteps
+        self._init_config["scheduler_name"] = scheduler_name
+
+    def _make_schedule_tensors(self, scheduler_name: SchedulerName, timesteps: int) -> dict[str, tf.Tensor]:
+        """Build the active noising schedule without changing the model configuration."""
+
         generated_schedules = make_schedule(
             kind=scheduler_name, 
             num_steps=timesteps
@@ -4740,10 +4823,7 @@ class DiffusionModel(ArgumentSaverModel):
             schedules["sigmas"] = noise_rates
             schedules["betas"] = 1. - alpha_bar / previous_alpha_bar
 
-        self.schedules = schedules
-        self.scheduler_name = scheduler_name
-        self.timesteps = timesteps
-        self._init_config["scheduler_name"] = scheduler_name
+        return schedules
 
     def get_noise_and_signal_rates(
         self, 
@@ -5781,17 +5861,18 @@ class DiffusionModel(ArgumentSaverModel):
         x0 = tf.cast(x0, stable_dtype)
         x0_pred = tf.cast(x0_pred, stable_dtype)
 
+        score_noise = not evaluation or self._evaluation_noise_enabled is not False
         noise_loss = self._compute_base_loss(
             noises, 
             noises_pred, 
             evaluation=evaluation
-        )
+        ) if score_noise else tf.zeros((), stable_dtype)
         cond_noise_loss, uncond_noise_loss = self.compute_separate_noise_losses(
             noises, 
             noises_pred, 
             cond_labels, 
             evaluation=evaluation
-        ) if self.show_separate_noise_losses else (None, None)
+        ) if self.show_separate_noise_losses and score_noise else (None, None)
         noise_distil_loss = self.compute_distil_noise_loss(
             teacher_noises_pred, 
             noises_pred, 
@@ -6391,7 +6472,7 @@ class DiffusionModel(ArgumentSaverModel):
         if use_total_loss is None:
             use_total_loss = (use_image_loss or self.use_fid_loss or self.use_kid_loss or use_kl_loss or
                               use_ctr_loss or use_noise_distil_loss or
-                              (evaluation and (self.force_test_fid or self.force_test_kid)))
+                              (evaluation and (self.force_test_fid or self.force_test_kid or self._evaluation_noise_enabled is not None)))
 
         stable_dtype = tf.as_dtype(self.dtype_policy.variable_dtype)
         batch_weight = tf.cast(tf.shape(classes)[0], stable_dtype) \
@@ -6421,14 +6502,10 @@ class DiffusionModel(ArgumentSaverModel):
                 self.total_loss_tracker.result()
             })
 
-        self.noise_loss_tracker.update_state(
-            noise_loss, 
-            sample_weight=batch_weight
-        )
-        results.update({
-            self.noise_loss_tracker.name: 
-            self.noise_loss_tracker.result()
-        })       
+        # A caller may explicitly turn off the primary noise diagnostic for this evaluation.
+        if not evaluation or self._evaluation_noise_enabled is not False:
+            self.noise_loss_tracker.update_state(noise_loss, sample_weight=batch_weight)
+            results[self.noise_loss_tracker.name] = self.noise_loss_tracker.result()
 
         # Update optional split means using sample counts rather than batches.
         if cond_noise_loss is not None and uncond_noise_loss is not None:

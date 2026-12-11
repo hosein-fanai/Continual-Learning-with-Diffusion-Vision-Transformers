@@ -344,9 +344,69 @@ upcoming task's support through `set_classifier_teacher_network` or
 existing persistent-specialist behavior until the caller explicitly requests a
 rebuild.
 
-Omitting `evaluate(network_name=...)` inherits `test_network_name`, including
-validation inside `fit`. Explicit `"raw"`/`"ema"` overrides apply only to that
-evaluation call; without EMA, both selectors resolve to the raw network.
+### Evaluate with temporary settings
+
+`evaluate()` inherits the wrapper's configured validation settings, including
+during `fit()`. Pass an override directly to `evaluate()` to change it for one
+call. The wrapper restores its settings when the call returns or raises.
+
+This call measures KID on raw-network reconstructions using a saved feature
+extractor and a guidance scale of 2.
+
+```python
+scores = model.evaluate(
+    valset, 
+    network_name="raw", 
+    test_cfg_scale=2., 
+    kid_loss_coef=0., 
+    force_test_kid=True, 
+    image_metric_feature_extractor_path="feature_extractor.keras", 
+    return_dict=True, 
+    verbose=0
+)
+```
+
+`network_name` and `test_network_name` select the evaluation network. Without
+EMA, both `"raw"` and `"ema"` resolve to the raw network. A positive image, FID
+or KID coefficient adds that component to the evaluation loss. Its
+`force_test_*` flag reports the component even at zero weight. For example,
+pass both `image_loss_coef=0.` and `force_test_image_loss=False` to omit the
+image metric. Explicitly passing `noise_loss_coef=0.` suppresses the primary
+noise metric for that call. Set `evaluation_loss="mae"` or `"mse"` to change
+the noise and image loss function, or pass `None` to use the compiled loss.
+
+The `use_test_*` switches and evaluator paths can also vary by call.
+`image_metric_feature_extractor_path=None` selects the default Inception
+extractor. Label consistency and TSTR each require their corresponding
+classifier path when enabled.
+
+`test_noisified_min_timesteps` and `test_noisified_max_timesteps` select the
+timesteps used to noise raw evaluation images. `test_cfg_scale` controls
+guidance for the one-step denoiser. `test_steps` and `test_eta` apply when a
+callback calls `sample()` during evaluation. Ordinary reconstruction metrics
+use a single denoising step. Keras' `steps` argument counts evaluation batches.
+
+`DiffusionClassifier.evaluate()` also accepts classifier and distillation
+coefficients. For example, `clf_loss_coef=0., clf_acc_coef=1.` reports primary
+classification accuracy and skips primary cross-entropy. The classifier and
+distillation timestep caps apply to their respective prediction passes.
+
+To score a different classifier teacher for one call, pass
+`classifier_teacher_network` with `clf_distil_loss_coef`. The specialist
+supplies the current teacher's predictions. `previous_teacher_clf_loss_weight`
+and `current_teacher_clf_loss_weight` weight the two teachers independently.
+`teacher_dynamic_classes=True` uses the ordinary teacher's established
+output-column mapping during evaluation. Class discovery and head growth
+belong to teacher fitting.
+
+Pass `clf_old_class_loss_weight` explicitly to reweight primary cross-entropy
+on the classes recorded in the previous teacher's task metadata. Classifier
+accuracy and distillation keep their own weights. A positive `barlow_loss_coef`
+passed to `evaluate()` adds the four-view Barlow loss on the selected network
+and reports the unweighted `barlow_loss`. This requires an RGB DiT classifier
+with CFG and `standardize` or `min-max` preprocessing. It applies to joint
+evaluation and to V2's discriminator phase. With both overrides omitted,
+validation uses equal old/new class weights and skips Barlow.
 
 ## Noising and forward APIs
 

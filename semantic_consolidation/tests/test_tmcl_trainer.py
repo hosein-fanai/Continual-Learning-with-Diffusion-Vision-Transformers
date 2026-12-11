@@ -1,7 +1,7 @@
 """Bounded native TMCL session and checkpoint integration contracts.
 
 Tiny RGB DiTs and fixed synthetic current-only cohorts exercise existing
-train_model and task recovery; no CIFAR download or benchmark scoring occurs.
+Keras phase fits and task recovery; no CIFAR download or benchmark scoring occurs.
 """
 
 from __future__ import annotations
@@ -136,10 +136,20 @@ class TMCLTrainerTests(unittest.TestCase):
         trainer.phase_validation = measure
         horizons = []
         trainer.phase_accuracy_callback = lambda phase, epoch: horizons.append((phase, epoch))
-        record = self._run(trainer, 0)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            record = self._run(trainer, 0, verbose=2)
         self.assertEqual(horizons, [("pretrain", 2), ("acquisition", 2), ("consolidation", 1)])
         steps = record["steps_per_epoch"]
         pretrain, acquisition, consolidation = [record[key] for key in ("pretrain", "acquisition", "consolidation")]
+        self.assertIn("Epoch 2/4", output.getvalue())
+        self.assertNotIn("Epoch 4/4", output.getvalue())
+        self.assertIn(f"{steps}/{steps}", output.getvalue())
+        self.assertIn("val_accuracy", output.getvalue())
+        self.assertIn("val_noise_loss", output.getvalue())
+        self.assertEqual([len(phase["history"]["loss"]) for phase in (pretrain, acquisition, consolidation)], [3, 2, 3])
+        self.assertEqual(consolidation["history"]["val_accuracy"], [.99, .985, .98])
+        self.assertNotIn("val_accuracy", acquisition["history"])
         self.assertEqual(pretrain["updates"], 3 * steps)
         self.assertEqual(pretrain["early_stopping"]["best_epoch"], 2)
         self.assertEqual(pretrain["optimizer_total_updates"], 2 * steps)
@@ -164,9 +174,11 @@ class TMCLTrainerTests(unittest.TestCase):
         value = tf.Variable(0.)
         guard = PhaseEarlyStopping(lambda: next(scores), [value], 2, 6, 3, 2, .05)
         guard.on_train_begin()
-        for batch in range(6):
-            value.assign(batch + 1.)
-            guard.on_train_batch_end(batch)
+        for epoch in range(3):
+            value.assign(2. * (epoch + 1))
+            logs = {}
+            guard.on_epoch_end(epoch, logs)
+            self.assertEqual("val_accuracy" in logs, epoch >= 1)
         value.assign(-1.)
         result = guard.restore()
         self.assertEqual([row["epoch"] for row in result["checks"]], [0, 2, 3, 3])
@@ -554,13 +566,13 @@ class TMCLTrainerTests(unittest.TestCase):
         """No historical images are required to retain and use the first task's gates."""
 
         tensorboard = Path(self.folder.name) / "tensorboard"
-        trainer = self._trainer(tensorboard_path=tensorboard)
+        trainer = self._trainer(replace(self.settings, acquisition_epochs=2), tensorboard_path=tensorboard)
         self.assertFalse(tensorboard.exists())
         output = io.StringIO()
         with redirect_stdout(output):
             first = self._run(trainer, 0, verbose=True)
-        for stage in ("Stage 1/3: Pre-training", "Stage 2/3: Modulation acquisition", "Stage 3/3: Consolidation"):
-            self.assertEqual(output.getvalue().count(f"TMCL task 1/2 | {stage} | epochs=1 updates=2"), 1)
+        for stage, epochs in [("Stage 1/3: Pre-training", 1), ("Stage 2/3: Modulation acquisition", 2), ("Stage 3/3: Consolidation", 1)]:
+            self.assertEqual(output.getvalue().count(f"TMCL task 1/2 | {stage} | epochs={epochs} updates={2 * epochs}"), 1)
         self.assertIn("TMCL initialized class modulations for [0, 1]", output.getvalue())
         old = [variable.numpy().copy() for variable in trainer.adapter.bank.variables_for([0, 1])]
         quiet = io.StringIO()
@@ -578,18 +590,18 @@ class TMCLTrainerTests(unittest.TestCase):
                 for path in directory.glob("events.out.tfevents.*"):
                     for event in tf.compat.v1.train.summary_iterator(str(path)):
                         for value in event.summary.value:
-                            # Native epoch summaries report the single Keras fit's phase-wide mean.
+                            # The event stores the same per-epoch mean as Keras history.
                             if value.tag.startswith("epoch_"):
                                 losses.setdefault(value.tag, []).append((event.step, float(tf.make_ndarray(value.tensor))))
                 for key in ("loss", "vi", "mi", "si", "opl"):
-                    np.testing.assert_allclose(losses["epoch_" + key], [(0, record[phase]["history"][key][-1])])
+                    np.testing.assert_allclose(losses["epoch_" + key], list(enumerate(record[phase]["history"][key])))
         self.assertEqual(first["current_examples"], 8)
         self.assertEqual(first["labelled_examples"], 4)
         self.assertEqual(first["steps_per_epoch"], 2)
         self.assertEqual(first["pretrain"]["updates"], 2)
         self.assertEqual(second["pretrain"]["updates"], 0)
         for record in (first, second):
-            self.assertEqual(record["acquisition"]["updates"], 2)
+            self.assertEqual(record["acquisition"]["updates"], 4)
             self.assertEqual(record["consolidation"]["updates"], 2)
             self.assertEqual(record["consolidation"]["example_draws"], 8)
             self.assertFalse(record["image_replay"])
