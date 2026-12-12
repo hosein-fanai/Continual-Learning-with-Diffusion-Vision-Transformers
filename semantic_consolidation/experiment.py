@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import asdict
 import gc
@@ -537,7 +537,7 @@ def _runtime_identity(config: object, task_count: int) -> dict:
             "readout_seeds": [derive_seed(seed, "tmcl_readout", index) for index in range(task_count)]}
 
 
-def run_experiment(config: object) -> dict[str, object]:
+def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] | None = None) -> dict[str, object]:
     """Train or resume the enabled standalone Config and evaluate every task boundary.
 
     Development scores the configured validation split. Final evaluation uses
@@ -546,6 +546,12 @@ def run_experiment(config: object) -> dict[str, object]:
     The result includes ``results_path``, session history
     and ``evaluations["tmcl"]`` with the sessions-by-tasks accuracy matrix,
     seen-task averages, checkpoints and split metadata in ``tmcl_results.json``.
+
+    By default all probes run on restored checkpoints after training. On a
+    fresh run, passing ``on_task_readout`` scores each intermediate boundary
+    before the next task. The callback receives the one-based task number
+    and frozen probe result once per boundary. Treat the result as read-only.
+    Final and resumed probes use the saved checkpoints. Callback errors propagate.
 
     ValueError identifies an incompatible config, split, vocabulary, artifact, replay
     budget or incomplete boundary sequence. FileExistsError indicates that a new
@@ -556,7 +562,7 @@ def run_experiment(config: object) -> dict[str, object]:
     from common.dataloader import get_dataset_spec, load_cifar10, load_cifar100, load_mnist
     from common.learner import _balanced_generation_labels, _limit_samples, _matched_current_class_count
     from common.model_builder import get_model
-    from common.recovery import find_latest_task_checkpoint, fingerprint_state
+    from common.recovery import capture_rng_state, find_latest_task_checkpoint, fingerprint_state, restore_rng_state
     from common.result_directory import reserve_result_directory
     from common.runtime import configure_runtime, derive_seed, effective_seed
     from semantic_consolidation.tmcl import TMCLTrainer
@@ -723,6 +729,32 @@ def run_experiment(config: object) -> dict[str, object]:
         trainer.tensorboard_path = log_root / (config.training.project_tag or "run") / "semantic"
     train_x = np.asarray(wrapper.preprocess(train_x), dtype="float32")
     eval_x = np.asarray(wrapper.preprocess(eval_x), dtype="float32")
+    readouts = []
+
+    def evaluate_boundary(adapter: object, index: int) -> None:
+        """Score the frozen adapter once with the seed for this zero-based boundary."""
+
+        # Identify the representation boundary scored by this frozen readout.
+        if verbose:
+            print(f"Task {index + 1}/{len(groups)} frozen {readout.method} readout", flush=True)
+        common = {"task_classes": groups, "feature_batch_size": readout.feature_batch_size}
+        # Each estimator has its own declared hyperparameters and finite frozen feature endpoint.
+        if readout.method == "linear":
+            result = linear_evaluate(
+                adapter, train_x, train_y, eval_x, eval_y, classes, 
+                epochs=readout.epochs, batch_size=readout.batch_size, last_layers=readout.last_layers, 
+                base_learning_rate=readout.base_learning_rate, verbose=verbose, 
+                seed=manifest["runtime"]["readout_seeds"][index], **common
+            )
+        # kNN does not fit a trainable readout head.
+        else:
+            result = knn_evaluate(adapter, train_x, train_y, eval_x, eval_y, classes, 
+                                  neighbors=readout.neighbors, temperature=readout.temperature, verbose=verbose, **common)
+        readouts.append(result)
+        # Publish only a completed probe after frozen-state verification.
+        if on_task_readout is not None:
+            on_task_readout(index + 1, result)
+
     for index in range(len(trainer.records), len(session_groups)):
         current = np.flatnonzero(np.isin(train_y, groups[index]))
         generated = None
@@ -764,33 +796,24 @@ def run_experiment(config: object) -> dict[str, object]:
             record["generated_replay_source"] = {"kind": "pretrained", "seed": replay_seed, 
                                                  "class_ids": external_labels.tolist()}
         trainer.save(checkpoint_root, verbose=verbose)
+        # A live observer needs this score before the next task starts.
+        if on_task_readout is not None and resume is None and index + 1 < len(session_groups):
+            rng = capture_rng_state()
+            try:
+                evaluate_boundary(trainer.adapter, index)
+            finally:
+                restore_rng_state(rng)
+            gc.collect()
     records = deepcopy(trainer.records)
     checkpoints = sorted(checkpoint_root.glob("task-[0-9][0-9][0-9][0-9]"))
     del trainer, wrapper, pretrained
     tf.keras.backend.clear_session()
     gc.collect()
-    readouts = []
-    for index, checkpoint in enumerate(checkpoints):
+    for index in range(len(readouts), len(checkpoints)):
         wrapper = get_model(factory)
         trainer = TMCLTrainer(wrapper, groups, settings)
-        trainer.restore(checkpoint, verbose=verbose)
-        # Identify the representation boundary scored by this frozen readout.
-        if verbose:
-            print(f"Task {index + 1}/{len(groups)} frozen {readout.method} readout", flush=True)
-        common = {"task_classes": groups, "feature_batch_size": readout.feature_batch_size}
-        # Each estimator has its own declared hyperparameters and finite frozen feature endpoint.
-        if readout.method == "linear":
-            result = linear_evaluate(
-                trainer.adapter, train_x, train_y, eval_x, eval_y, classes, 
-                epochs=readout.epochs, batch_size=readout.batch_size, last_layers=readout.last_layers, 
-                base_learning_rate=readout.base_learning_rate, verbose=verbose, 
-                seed=manifest["runtime"]["readout_seeds"][index], **common
-            )
-        # kNN does not fit a trainable readout head.
-        else:
-            result = knn_evaluate(trainer.adapter, train_x, train_y, eval_x, eval_y, classes, 
-                                  neighbors=readout.neighbors, temperature=readout.temperature, verbose=verbose, **common)
-        readouts.append(result)
+        trainer.restore(checkpoints[index], verbose=verbose)
+        evaluate_boundary(trainer.adapter, index)
         del trainer, wrapper
         tf.keras.backend.clear_session()
         gc.collect()
