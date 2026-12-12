@@ -155,6 +155,12 @@ def validate_experiment_config(config: object) -> None:
         task_size=continual.task_size, class_order_mode=continual.class_order_mode, 
         task_order_mode=continual.task_order_mode, seed=effective_seed(config)
     )
+    # A standalone session limit applies only to representation fitting.
+    if options.method == "standalone" and continual.max_tasks is not None:
+        # A prefix must select at least one of the declared task boundaries.
+        if type(continual.max_tasks) is not int or not 1 <= continual.max_tasks <= len(groups):
+            raise ValueError("max_tasks must select between one and all scheduled tasks.")
+        groups = groups[:continual.max_tasks]
     # OPL needs both within-class positives and another newly introduced class.
     if settings.mi_weight != 0 and settings.acquisition_epochs and any(len(group) < 2 for group in groups):
         raise ValueError("TMCL acquisition requires at least two classes in each task group.")
@@ -536,7 +542,8 @@ def run_experiment(config: object) -> dict[str, object]:
 
     Development scores the configured validation split. Final evaluation uses
     the official test split. Each frozen probe uses training labels across the
-    declared vocabulary. The result includes ``results_path``, session history
+    declared vocabulary, even when ``max_tasks`` caps representation sessions.
+    The result includes ``results_path``, session history
     and ``evaluations["tmcl"]`` with the sessions-by-tasks accuracy matrix,
     seen-task averages, checkpoints and split metadata in ``tmcl_results.json``.
 
@@ -576,8 +583,9 @@ def run_experiment(config: object) -> dict[str, object]:
     )
     positions = {label: index for index, label in enumerate(class_order)}
     groups = [[positions[label] for label in group] for group in original_groups]
+    session_groups = groups[:continual.max_tasks]
     # Sparse OPL requires positive and negative current classes in every executed acquisition.
-    if settings.mi_weight != 0 and settings.acquisition_epochs and any(len(group) < 2 for group in groups):
+    if settings.mi_weight != 0 and settings.acquisition_epochs and any(len(group) < 2 for group in session_groups):
         raise ValueError("TMCL acquisition requires at least two classes in each task group.")
     configure_runtime(dtype_policy="float32", deterministic_ops=config.training.deterministic_ops, seed=seed)
     loader = {"mnist": load_mnist, "cifar10": load_cifar10, "cifar100": load_cifar100}[config.dataset.name]
@@ -639,7 +647,7 @@ def run_experiment(config: object) -> dict[str, object]:
     pretrained = None
     replay_identity = None
     # Avoid loading a frozen generator when no later consolidation can consume its images.
-    if settings.consolidation_use_generated_replay and settings.consolidation_epochs and len(groups) > 1:
+    if settings.consolidation_use_generated_replay and settings.consolidation_epochs and len(session_groups) > 1:
         from semantic_consolidation.generative_replay import PretrainedReplayGenerator
 
 
@@ -686,6 +694,9 @@ def run_experiment(config: object) -> dict[str, object]:
         if fingerprint_state(previous_manifest) != fingerprint_state(manifest):
             raise ValueError("Standalone TMCL resume changed its data, schedule, source or evaluation protocol.")
         trainer.restore(resume, verbose=verbose)
+        # An earlier checkpoint cannot be rewound to a shorter prefix.
+        if len(trainer.records) > len(session_groups):
+            raise ValueError("The restored checkpoint already exceeds max_tasks.")
         existing = sorted(checkpoint_root.glob("task-[0-9][0-9][0-9][0-9]"))
         # Resuming an older or occupied partial sequence must fail before repeating training.
         if len(existing) != len(trainer.records) or existing[-1] != resume:
@@ -712,7 +723,7 @@ def run_experiment(config: object) -> dict[str, object]:
         trainer.tensorboard_path = log_root / (config.training.project_tag or "run") / "semantic"
     train_x = np.asarray(wrapper.preprocess(train_x), dtype="float32")
     eval_x = np.asarray(wrapper.preprocess(eval_x), dtype="float32")
-    for index in range(len(trainer.records), len(groups)):
+    for index in range(len(trainer.records), len(session_groups)):
         current = np.flatnonzero(np.isin(train_y, groups[index]))
         generated = None
         replay_seed = derive_seed(seed, "tmcl_pretrained_replay", index)
@@ -785,7 +796,7 @@ def run_experiment(config: object) -> dict[str, object]:
         gc.collect()
     matrix = [[task["accuracy"] for task in result["metrics"]["tasks"]] for result in readouts]
     # A completed run has one separately evaluated boundary for every task.
-    if len(matrix) != len(groups):
+    if len(matrix) != len(session_groups):
         raise ValueError("Standalone TMCL checkpoint sequence is incomplete.")
     evidence = {"method": "standalone_tmcl", "sessions": records, "readouts": readouts, 
                 "accuracy_matrix": matrix, "checkpoint_paths": [str(path) for path in checkpoints], 

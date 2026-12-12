@@ -518,6 +518,13 @@ For the CIFAR-10 adaptation this means all ten classes. A seen-only vocabulary
 is a separately labelled adaptation and cannot populate the paper's future-task
 transfer matrix.
 
+Set `continually_learn.max_tasks` to train a prefix of the declared task
+schedule. For example, with five digit pairs and `max_tasks: 2`, the backbone
+trains on the first two pairs. Each of the two frozen readouts still predicts
+among all ten digits. The final continual accuracy is the unweighted mean of
+the first two pairs' accuracies from the second readout. The full row retains
+all five pair scores.
+
 For a frozen boundary, the actual evaluation APIs can be called as follows.
 `probe_train_raw_images` and `probe_train_class_ids` contain the declared
 full-vocabulary training bank; `evaluation_raw_images` and
