@@ -1815,8 +1815,9 @@ def _run_continual_tasks(
         resume_from (str | None): Checkpoint root or committed task directory; None starts a
             new experiment. Recovery validates descriptor, schedule, topology, and optimizer
             state. Defaults to ``None``.
-        experiment_phase (str): development evaluates validation only; legacy also evaluates
-            test. Confirmation and test-informed benchmark additionally authenticate the
+        experiment_phase (str): development evaluates validation only. Legacy also evaluates
+            test. Standalone TMCL additionally supports final for official test only.
+            Confirmation and test-informed benchmark additionally authenticate the
             frozen manifest/run identity. Defaults to ``'legacy'``.
         experiment_manifest_path (str | None): Frozen experiment-manifest path required for
             confirmation or benchmark; None is unused in other phases. Defaults to ``None``.
@@ -1889,7 +1890,13 @@ def _run_continual_tasks(
         accuracy_stage (object | None): Optional HPO task-boundary owner with
             restore and finish hooks for a fresh-optimizer, accuracy-only V1 run.
         semantic_consolidation (Mapping[str, object] | None): Optional serialized
-            enabled hybrid or hybrid_v2 TMCL configuration. None retains ordinary training.
+            enabled standalone, hybrid or hybrid_v2 TMCL configuration. None retains ordinary training.
+            Standalone uses a caller-built DiT classifier with num_classes=None
+            and the native MNIST or CIFAR loader.
+            Set use_generative_model_classifier=True, use_generative_replay=False and
+            experiment_phase="development", "legacy" or "final". TMCL owns its phase optimizers and
+            always saves task checkpoints. The independent probe scores all declared classes,
+            while only learned groups contribute to the task average.
             Acquisition uses the current real classes. Consolidation may include
             generated old-class images when requested. A positive joint loss
             uses current real and selected ordinary replay rows as supervision.
@@ -1905,6 +1912,8 @@ def _run_continual_tasks(
             of the learned task count and task-balanced validation fraction before
             each task-end cutoff check. An observer with a checkpoint method can
             also receive single-pass joint and semantic validation measurements.
+            Standalone TMCL reports the primary split without a cutoff. In legacy
+            mode a cutoff switches the callback and pruning to validation.
         joint_prefix: An authenticated two-task campaign request to capture or load task one's ordinary V1 fit.
         evaluate_after_joint_training (bool): Evaluate the joint DiT classifier after its fit. Defaults to True.
         evaluate_after_pretraining (bool): Evaluate an executed semantic pretraining stage. Defaults to True.
@@ -1929,6 +1938,9 @@ def _run_continual_tasks(
         raw_single_pass, ema_single_pass, raw_ensemble and ema_ensemble readouts.
         Each readout gives the example-weighted accuracy and task_accuracies in learned-group order.
         A disabled primary view yields unavailable accuracy, and unavailable groups are NaN.
+        Standalone TMCL returns frozen probe readouts and seen-task averages in
+        accuracies. Legacy uses official test for accuracies and accuracy_matrix,
+        and adds validation_accuracies and validation_accuracy_matrix.
         Additional entries include
         resource/mechanistic diagnostics, original schedule, task seeds, continual metrics,
         trained classifier and generator references, run descriptor, and checkpoint
@@ -1947,6 +1959,89 @@ def _run_continual_tasks(
         Exception: Dataset, Keras training, callback, artifact, and checkpoint errors
             propagate from their owning APIs.
     """
+
+    # Standalone TMCL owns its task loop, frozen readouts and checkpoint format.
+    if semantic_consolidation and semantic_consolidation.get("enabled") and semantic_consolidation.get("method") == "standalone":
+        from common.dataloader import load_cifar10, load_cifar100, load_mnist
+        from semantic_consolidation.experiment import run_experiment
+
+
+        # An ordinary joint fit or replay pool would change the representation experiment.
+        if (not isinstance(generative_model, DiffusionClassifier) or not use_generative_model_classifier
+                or not isinstance(generative_model.network, DiTClassifier) or not keep_same_model
+                or use_buffer or use_generative_replay or use_distillation or train_classifier_separately
+                or use_ensemble_accuracy or evaluate_ensemble_accuracy or reinstantiate_optimizer
+                or any(teacher is not None for teacher in (teacher_network, classifier_teacher_network, noise_teacher_network))):
+            raise ValueError("Standalone TMCL requires one DiT classifier without ordinary replay, distillation or ensemble evaluation.")
+        _validate_supplied_model_runtime(generative_model, role="standalone DiT classifier", seed=seed)
+        # Standalone checkpoints reconstruct a growing head from the task vocabulary.
+        if not generative_model.network.dynamic_num_classes:
+            raise ValueError("Standalone TMCL requires a growing DiT classifier built with num_classes=None.")
+        datasets = {load_mnist: "mnist", load_cifar10: "cifar10", load_cifar100: "cifar100"}
+        # Reuse the standalone runner's raw sparse data contract and label remapping.
+        if load_dataset_fn not in datasets:
+            raise ValueError("Standalone TMCL requires load_mnist, load_cifar10 or load_cifar100.")
+        data = dict(load_dataset_fn_kwargs or {})
+        loader_seed = data.pop("seed", None)
+        options = dict(semantic_consolidation)
+        # Keep the semantic split seed independent of the model seed.
+        if options.get("dataset_seed") is None:
+            options["dataset_seed"] = dataset_seed if dataset_seed is not None else loader_seed
+        # Serialize architecture only. The live wrapper owns the training weights.
+        network = generative_model.network.get_config()
+        wrapper = generative_model.get_config()
+        wrapper.pop("network", None)
+        for settings in (network, wrapper):
+            for key in ("name", "dtype", "dynamic", "trainable"):
+                settings.pop(key, None)
+        wrapper_name = "diffusion_classifier_v2" if isinstance(generative_model, DiffusionClassifierV2) else "diffusion_classifier"
+        config = Config(
+            dataset={"validation_ratio": .2, **data, "name": datasets[load_dataset_fn], "batch_size": batch_size, 
+                     "max_train_samples": max_train_samples, "max_val_samples": max_val_samples, 
+                     "pad": pad, "return_features": bool(return_features)}, 
+            model={"name": "dit_classifier", "kwargs": network, "wrapper_name": wrapper_name, "wrapper_kwargs": wrapper}, 
+            continually_learn={
+                "class_num": class_num, "class_order": class_order, "task_groups": task_groups, "task_size": task_size, 
+                "class_order_mode": class_order_mode, "task_order_mode": task_order_mode, "max_tasks": max_tasks, 
+                "use_generative_model_classifier": True, "use_generative_replay": False, "experiment_phase": experiment_phase, 
+                "replay_budget_mode": replay_budget_mode, "replay_old_examples": replay_old_examples, 
+                "replay_generation_batch_size": replay_generation_batch_size, "generative_model_kwargs": generative_model_kwargs or {}, 
+                "checkpoint_dir": str(checkpoint_dir) if checkpoint_dir is not None else None, 
+                "resume_from": str(resume_from) if resume_from is not None else None, "seed": seed
+            }, 
+            semantic_consolidation=options, 
+            training={
+                "task": "continual", "fit_method": fit_method, "use_valset": use_valset, 
+                "results_path": str(Path(checkpoint_dir).parent) if checkpoint_dir else "files/results", 
+                "tensorboard": semantic_tensorboard_path is not None, "tensorboard_path": semantic_tensorboard_path, 
+                "deterministic_ops": deterministic_ops, "dtype_policy": dtype_policy or generative_model.network.dtype_policy.name, 
+                "verbose": verbose, "seed": seed
+            }
+        )
+
+        config.semantic_consolidation.settings.setdefault("batch_size", batch_size)
+
+        def report_probe(task: int, readout: dict) -> None:
+            """Report only the learned prefix of the full-vocabulary frozen readout."""
+
+            # Legacy reports test scores by default but never uses them to prune.
+            metrics = readout["metrics"]
+            if min_task_average_accuracy is not None:  # The cutoff observes the validation split.
+                metrics = readout.get("validation_metrics", metrics)
+            scores = [group["accuracy"] for group in metrics["tasks"][:task]]
+            # Use the same observer as ordinary training without activating pruning by default.
+            if min_task_average_accuracy is not None:
+                check_task_average_accuracy(scores, min_task_average_accuracy, on_task_accuracy)
+            elif on_task_accuracy is not None:  # Report the seen-task mean even in a full run.
+                on_task_accuracy(task, float(np.mean(scores)))
+
+        run = run_experiment(config, on_task_readout=report_probe, generative_model=generative_model)
+        evidence = run["evaluations"]["tmcl"]
+        # Direct callers may request the trained wrapper for the usual save_weights workflow.
+        if return_details:
+            return {**evidence, "generative_model": generative_model, "semantic_histories": evidence["sessions"], 
+                    "results_path": run["results_path"], "evaluations": run["evaluations"]}
+        return evidence["accuracies"]
 
     # Task pruning requires the ordinary learner's validation matrices at each boundary.
     if min_task_average_accuracy is not None and (not use_valset or accuracy_stage is not None):
@@ -5923,7 +6018,10 @@ def continually_learn(
         list[float] | dict[str, object]: Direct mode returns only accuracies unless
         return_details=True is passed. Config mode follows
         config.continually_learn.return_details; detailed output additionally includes the
-        common main pipeline's evaluations mapping. Detailed results in either mode include
+        common main pipeline's evaluations mapping. Standalone TMCL details contain
+        the frozen readouts, accuracy_matrix, accuracies, sessions and checkpoint_paths.
+        Direct standalone calls also return the trained generative_model and results_path.
+        Ordinary and hybrid runs include
         task_replay_metrics, a list in task order. Each dictionary contains the enabled
         measurements for replay generated at that task. Tasks without measurements use {}.
         task_accuracy_evaluations records the enabled ordinary and ensemble classifier

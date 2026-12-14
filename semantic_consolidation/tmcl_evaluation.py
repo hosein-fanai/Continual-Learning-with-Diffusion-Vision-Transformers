@@ -13,6 +13,8 @@ Reference: Dendritic-Learning-Group/tmcl at
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import numpy as np
 import tensorflow as tf
 
@@ -262,12 +264,31 @@ class _EpochCosine(tf.keras.callbacks.Callback):
         self.rates.append(float(rate))
 
 
+def _readout_metrics(predict: Callable[[np.ndarray], np.ndarray], features: np.ndarray, labels: np.ndarray, 
+                     classes: list[int], task_classes: list[list[int]] | None, adapter: object, 
+                     last_layers: int, feature_batch_size: int, 
+                     validation_data: tuple[np.ndarray, np.ndarray] | None = None, verbose: int | str = 0) -> dict:
+    """Score the primary features and optional validation images with one fixed predictor.
+
+    Both splits use the same class IDs, task partition and frozen feature settings.
+    Keep the counts and accuracies separate even when the split sizes differ.
+    """
+
+    scores = {"metrics": classification_metrics(predict(features), labels, classes, task_classes)}
+    # Only legacy requests a second split at the same representation boundary.
+    if validation_data is not None:
+        images, targets = validation_data
+        validation = extract_frozen_features(adapter, images, last_layers, feature_batch_size, verbose=verbose)
+        scores["validation_metrics"] = classification_metrics(predict(validation), targets, classes, task_classes)
+    return scores
+
+
 def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.ndarray, 
                     eval_images: np.ndarray, eval_labels: np.ndarray, classes: list[int], 
                     task_classes: list[list[int]] | None = None, epochs: int = 100, 
                     batch_size: int = 1024, last_layers: int = 4, 
                     feature_batch_size: int = 256, base_learning_rate: float = .1, 
-                    verbose: int | str = 0, seed: int = 101) -> dict[str, object]:
+                    verbose: int | str = 0, seed: int = 101, **kwargs: object) -> dict[str, object]:
     """Fit a fresh native linear probe on all training labels and evaluate clean images.
 
     The fixed encoder permits exact caching of both horizontal-flip states;
@@ -297,6 +318,8 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
         verbose (int | str): Progress setting, silent by default (0).
         seed (int): Seed for head initialization, shuffling and applicable flips.
             Default 101.
+        **kwargs: Optional validation_data=(images, labels) in the same format as
+            the evaluation split. Adds validation_metrics from the same fitted head.
 
     Returns:
         dict: Classification metrics, feature specification, optimizer update
@@ -368,6 +391,13 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
         initializer.uniform(-bound, bound, len(classes)).astype("float32")
     ])
     schedule = _EpochCosine(rate, epochs)
+
+    def predict(features: np.ndarray) -> np.ndarray:
+        """Map frozen features to external class IDs using the fitted linear head."""
+
+        probabilities = model.predict(features, batch_size=feature_batch_size, verbose=verbose)
+        return np.asarray(classes)[np.argmax(probabilities, axis=1)]
+
     try:
         history = train_model(
             None, model, dataset, save_config_=False, extra_callbacks=[schedule], 
@@ -381,15 +411,15 @@ def linear_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.
         # Prediction runs on cached features after the separate linear fit has completed.
         if verbose:
             print("TMCL linear readout prediction", flush=True)
-        probabilities = model.predict(evaluation, batch_size=feature_batch_size, verbose=verbose)
-        predicted = np.asarray(classes)[np.argmax(probabilities, axis=1)]
+        scores = _readout_metrics(predict, evaluation, np.asarray(eval_labels), classes, task_classes, 
+                                  adapter, last_layers, feature_batch_size, verbose=verbose, **kwargs)
     finally:
         _require_frozen(before, adapter)
-    metrics = classification_metrics(predicted, np.asarray(eval_labels), classes, task_classes)
     # Report accuracy only after the frozen state and predictions have been verified.
     if verbose:
+        metrics = scores["metrics"]
         print(f"TMCL linear readout accuracy={metrics['accuracy']:.6g} ({metrics['correct']}/{metrics['count']})", flush=True)
-    return {"method": "linear", "metrics": metrics, 
+    return {"method": "linear", **scores, 
             "feature_spec": adapter.readout_spec(last_layers), "classes": list(classes), 
             "epochs": epochs, "batch_size": batch_size, "optimizer_updates": expected_updates, 
             "learning_rates": schedule.rates, "history": history, "seed": seed, 
@@ -465,7 +495,8 @@ def weighted_knn_predict(bank: np.ndarray, bank_labels: np.ndarray, queries: np.
 def knn_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.ndarray, 
                  eval_images: np.ndarray, eval_labels: np.ndarray, classes: list[int], 
                  task_classes: list[list[int]] | None = None, neighbors: int = 20, 
-                 temperature: float = .07, feature_batch_size: int = 256, verbose: int | str = 0) -> dict[str, object]:
+                 temperature: float = .07, feature_batch_size: int = 256, verbose: int | str = 0, 
+                 **kwargs: object) -> dict[str, object]:
     """Evaluate clean last-layer features with a full-label bank and no learned probe.
 
     Args:
@@ -482,6 +513,8 @@ def knn_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.nda
         temperature (float): Positive vote temperature, default 0.07.
         feature_batch_size (int): Extraction and query chunk size, default 256.
         verbose (int | str): Progress setting. Default 0 is silent.
+        **kwargs: Optional validation_data=(images, labels) in the same format as
+            the query split. Adds validation_metrics using the same feature bank.
 
     Returns:
         dict: Classification metrics, feature specification, bank size,
@@ -493,14 +526,21 @@ def knn_evaluate(adapter: object, train_images: np.ndarray, train_labels: np.nda
         print(f"TMCL kNN readout bank={len(train_images)} queries={len(eval_images)} neighbors={neighbors}", flush=True)
     bank = extract_frozen_features(adapter, train_images, 1, feature_batch_size, verbose=verbose)
     queries = extract_frozen_features(adapter, eval_images, 1, feature_batch_size, verbose=verbose)
-    predictions = weighted_knn_predict(
-        bank, train_labels, queries, classes, neighbors, temperature, feature_batch_size, verbose=verbose
-    )
-    metrics = classification_metrics(predictions, np.asarray(eval_labels), classes, task_classes)
+
+    def predict(features: np.ndarray) -> np.ndarray:
+        """Vote on the supplied features against the same full training bank."""
+
+        return weighted_knn_predict(
+            bank, train_labels, features, classes, neighbors, temperature, feature_batch_size, verbose=verbose
+        )
+
+    scores = _readout_metrics(predict, queries, np.asarray(eval_labels), classes, task_classes, 
+                              adapter, 1, feature_batch_size, verbose=verbose, **kwargs)
     # Report the count as well as the fraction for bounded query cohorts.
     if verbose:
+        metrics = scores["metrics"]
         print(f"TMCL kNN readout accuracy={metrics['accuracy']:.6g} ({metrics['correct']}/{metrics['count']})", flush=True)
-    return {"method": "weighted_knn", "metrics": metrics, 
+    return {"method": "weighted_knn", **scores, 
             "feature_spec": adapter.readout_spec(1), "classes": list(classes), 
             "neighbors": neighbors, "temperature": temperature, "bank_rows": len(bank), 
             "zero_norm_bank_rows": int(np.sum(np.linalg.norm(bank, axis=1) == 0)), 

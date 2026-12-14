@@ -133,11 +133,11 @@ def validate_experiment_config(config: object) -> None:
     if options.method in ("hybrid", "hybrid_v2") and not config.continually_learn.use_generative_model_classifier:
         raise ValueError("Hybrid TMCL requires continually_learn.use_generative_model_classifier=true.")
     continual = config.continually_learn
-    # Standalone evaluation explicitly separates validation selection from final test scoring.
-    if options.method == "standalone" and (continual.experiment_phase not in ("development", "final")
+    # Keep held-out training rows separate from official test data in all three modes.
+    if options.method == "standalone" and (continual.experiment_phase not in ("development", "legacy", "final")
             or config.dataset.validation_source != "split" or not config.training.use_valset
             or config.dataset.validation_ratio <= 0):
-        raise ValueError("Standalone TMCL requires split validation, use_valset=true and experiment_phase=development or final.")
+        raise ValueError("Standalone TMCL requires split validation, use_valset=true and experiment_phase=development, legacy or final.")
     settings = options.resolved_settings(
         effective_seed(config), test_network_name=wrapper.get("test_network_name", "ema"), use_ema=wrapper.get("use_ema", True)
     )
@@ -537,21 +537,26 @@ def _runtime_identity(config: object, task_count: int) -> dict:
             "readout_seeds": [derive_seed(seed, "tmcl_readout", index) for index in range(task_count)]}
 
 
-def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] | None = None) -> dict[str, object]:
+def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] | None = None, 
+                   generative_model: object | None = None) -> dict[str, object]:
     """Train or resume the enabled standalone Config and evaluate every task boundary.
 
     Development scores the configured validation split. Final evaluation uses
-    the official test split. Each frozen probe uses training labels across the
+    the official test split. Legacy scores both with the same probe, returning
+    test scores as primary and adding validation_accuracy_matrix and
+    validation_accuracies. Each frozen probe uses training labels across the
     declared vocabulary, even when ``max_tasks`` caps representation sessions.
     The result includes ``results_path``, session history
     and ``evaluations["tmcl"]`` with the sessions-by-tasks accuracy matrix,
     seen-task averages, checkpoints and split metadata in ``tmcl_results.json``.
 
     By default all probes run on restored checkpoints after training. On a
-    fresh run, passing ``on_task_readout`` scores each intermediate boundary
+    fresh run, legacy mode or passing ``on_task_readout`` scores each intermediate boundary
     before the next task. The callback receives the one-based task number
     and frozen probe result once per boundary. Treat the result as read-only.
     Final and resumed probes use the saved checkpoints. Callback errors propagate.
+    Direct continual calls supply a compiled generative_model matching config.model.
+    It grows and trains in place. The default None builds the wrapper from the config.
 
     ValueError identifies an incompatible config, split, vocabulary, artifact, replay
     budget or incomplete boundary sequence. FileExistsError indicates that a new
@@ -597,20 +602,8 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
     loader = {"mnist": load_mnist, "cifar10": load_cifar10, "cifar100": load_cifar100}[config.dataset.name]
     arrays = loader(indices=None, validation_ratio=config.dataset.validation_ratio, preprocess=None, 
                     return_features=False, onehot_labels=False, verbose=verbose, seed=dataset_seed)
-    final = continual.experiment_phase == "final"
-    # Development must not fall through to official-test feedback.
-    if continual.experiment_phase not in ("development", "final"):
-        raise ValueError("Standalone TMCL requires experiment_phase=development or final.")
-    train_x, train_y = arrays[:2]
-    eval_x, eval_y = arrays[4:] if final else arrays[2:4]
-    del arrays
-    # Frozen evaluation requires an explicit nonempty selected endpoint.
-    if eval_x is None or not len(eval_x):
-        raise ValueError("Standalone TMCL requires a nonempty configured evaluation split.")
-    # MNIST storage omits the singleton channel; native DiT and readouts require NHWC.
-    if config.dataset.name == "mnist":
-        train_x = np.asarray(train_x)[..., None]
-        eval_x = np.asarray(eval_x)[..., None]
+    legacy = continual.experiment_phase == "legacy"
+    test_enabled = continual.experiment_phase in ("legacy", "final")
 
     def select(images: np.ndarray, labels: np.ndarray, cap: int | None, stream: str) -> tuple[np.ndarray, np.ndarray]:
         """Select scheduled classes, preserve sparse IDs and cap rows reproducibly.
@@ -619,18 +612,32 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
         name separates reproducible training and evaluation draws.
         """
 
+        # Every selected split must support a full-vocabulary readout.
+        if images is None or not len(images):
+            raise ValueError("Standalone TMCL requires nonempty training and evaluation splits.")
+        # MNIST storage omits the singleton channel required by DiT.
+        if config.dataset.name == "mnist":
+            images = np.asarray(images)[..., None]
         ids = np.asarray(labels).reshape(-1)
         rows = np.isin(ids, class_order)
         images, ids = _limit_samples(np.asarray(images)[rows], ids[rows], cap, 
                                     np.random.default_rng(derive_seed(dataset_seed, stream)))
+        # Check each cohort after capping so no task has an undefined accuracy.
+        if set(ids.tolist()) != set(class_order):
+            raise ValueError("TMCL training and evaluation splits must cover all scheduled classes.")
         return images, np.asarray([positions[int(label)] for label in ids], dtype="int64")
 
-    train_x, train_y = select(train_x, train_y, config.dataset.max_train_samples, "tmcl_train_cap")
-    eval_x, eval_y = select(eval_x, eval_y, None if final else config.dataset.max_val_samples, "tmcl_eval_cap")
+    train_x, train_y = select(arrays[0], arrays[1], config.dataset.max_train_samples, "tmcl_train_cap")
+    # Only training-derived validation rows are subject to max_val_samples.
+    if continual.experiment_phase != "final":
+        val_x, val_y = select(arrays[2], arrays[3], config.dataset.max_val_samples, "tmcl_eval_cap")
+    # Development never accesses official test rows for the readout.
+    if test_enabled:
+        eval_x, eval_y = select(arrays[4], arrays[5], None, "tmcl_eval_cap")
+    else:  # Development reports validation as the primary split.
+        eval_x, eval_y = val_x, val_y
+    del arrays
     classes = list(range(len(class_order)))
-    # Missing classes invalidate the full-vocabulary probe before model fitting.
-    if set(train_y.tolist()) != set(classes) or set(eval_y.tolist()) != set(classes):
-        raise ValueError("TMCL training and evaluation splits must cover all scheduled classes.")
     readout = options.readout
     # Linear drop-remainder and kNN neighbor counts need a sufficiently large feature bank.
     if len(train_x) < (readout.batch_size if readout.method == "linear" else readout.neighbors):
@@ -678,19 +685,23 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
         }
         # Constructing the frozen generator must not select the student's RNG streams.
         configure_runtime(dtype_policy="float32", deterministic_ops=config.training.deterministic_ops, seed=seed)
-    wrapper = get_model(factory)
+    wrapper = get_model(factory) if generative_model is None else generative_model
     trainer = TMCLTrainer(wrapper, groups, settings)
     trainer.adapter.readout_spec(readout.last_layers if readout.method == "linear" else 1)
     manifest = {
         "method": "standalone_tmcl", "trainer_identity": trainer.identity, "class_order": class_order, 
         "task_groups": original_groups, "dataset_seed": dataset_seed, "settings": asdict(settings), 
         "runtime": _runtime_identity(config, len(groups)), "generated_replay": replay_identity, 
-        "readout": asdict(readout), "evaluation_source": "official_test" if final else "held_out_training_validation", 
+        "readout": asdict(readout), "evaluation_source": "official_test" if test_enabled else "held_out_training_validation", 
         "labelled_rows": {str(index): rows.tolist() for index, rows in labelled.items()}, 
         "data": {key: _array_identity(value) for key, value in (
             ("train_images", train_x), ("train_labels", train_y), ("eval_images", eval_x), ("eval_labels", eval_y)
         )}
     }
+    # A legacy checkpoint binds both cohorts and cannot be resumed as a test-only run.
+    if legacy:
+        manifest["validation_source"] = "held_out_training_validation"
+        manifest["data"].update(validation_images=_array_identity(val_x), validation_labels=_array_identity(val_y))
     resume = find_latest_task_checkpoint(continual.resume_from) if continual.resume_from is not None else None
     # A resumed run must authenticate the exact data/label/readout experiment before restoring.
     if resume is not None:
@@ -729,7 +740,13 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
         trainer.tensorboard_path = log_root / (config.training.project_tag or "run") / "semantic"
     train_x = np.asarray(wrapper.preprocess(train_x), dtype="float32")
     eval_x = np.asarray(wrapper.preprocess(eval_x), dtype="float32")
+    common = {"task_classes": groups, "feature_batch_size": readout.feature_batch_size}
+    # Preprocess the second split once for all boundaries, outside the training bank.
+    if legacy:
+        common["validation_data"] = (np.asarray(wrapper.preprocess(val_x), dtype="float32"), val_y)
     readouts = []
+    matrices = {"": [], "validation_": []} if legacy else {"": []}
+    averages = {prefix: [] for prefix in matrices}
 
     def evaluate_boundary(adapter: object, index: int) -> None:
         """Score the frozen adapter once with the seed for this zero-based boundary."""
@@ -737,7 +754,6 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
         # Identify the representation boundary scored by this frozen readout.
         if verbose:
             print(f"Task {index + 1}/{len(groups)} frozen {readout.method} readout", flush=True)
-        common = {"task_classes": groups, "feature_batch_size": readout.feature_batch_size}
         # Each estimator has its own declared hyperparameters and finite frozen feature endpoint.
         if readout.method == "linear":
             result = linear_evaluate(
@@ -751,6 +767,14 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
             result = knn_evaluate(adapter, train_x, train_y, eval_x, eval_y, classes, 
                                   neighbors=readout.neighbors, temperature=readout.temperature, verbose=verbose, **common)
         readouts.append(result)
+        for prefix, matrix in matrices.items():
+            row = [task["accuracy"] for task in result[prefix + "metrics"]["tasks"]]
+            matrix.append(row)
+            averages[prefix].append(float(np.mean(row[:index + 1])))
+        # Display seen-task means separately from the whole-vocabulary probe accuracy.
+        if verbose and legacy:
+            print(f"Task {index + 1} continual accuracy  |  Validation {averages['validation_'][-1]:.4%}"
+                  f"  |  Official test {averages[''][-1]:.4%}", flush=True)
         # Publish only a completed probe after frozen-state verification.
         if on_task_readout is not None:
             on_task_readout(index + 1, result)
@@ -796,8 +820,8 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
             record["generated_replay_source"] = {"kind": "pretrained", "seed": replay_seed, 
                                                  "class_ids": external_labels.tolist()}
         trainer.save(checkpoint_root, verbose=verbose)
-        # A live observer needs this score before the next task starts.
-        if on_task_readout is not None and resume is None and index + 1 < len(session_groups):
+        # Report fresh legacy boundaries and live callbacks before starting the next task.
+        if (legacy or on_task_readout is not None) and resume is None and index + 1 < len(session_groups):
             rng = capture_rng_state()
             try:
                 evaluate_boundary(trainer.adapter, index)
@@ -817,16 +841,17 @@ def run_experiment(config: object, on_task_readout: Callable[[int, dict], None] 
         del trainer, wrapper
         tf.keras.backend.clear_session()
         gc.collect()
-    matrix = [[task["accuracy"] for task in result["metrics"]["tasks"]] for result in readouts]
     # A completed run has one separately evaluated boundary for every task.
-    if len(matrix) != len(session_groups):
+    if len(readouts) != len(session_groups):
         raise ValueError("Standalone TMCL checkpoint sequence is incomplete.")
     evidence = {"method": "standalone_tmcl", "sessions": records, "readouts": readouts, 
-                "accuracy_matrix": matrix, "checkpoint_paths": [str(path) for path in checkpoints], 
+                "checkpoint_paths": [str(path) for path in checkpoints], 
                 "class_order": class_order, "task_classes": original_groups, 
-                "accuracies": [float(np.mean(row[:index + 1])) for index, row in enumerate(matrix)], 
-                "official_test_evaluated": final, "ordinary_joint_fitting_executed": False, 
+                "official_test_evaluated": test_enabled, "ordinary_joint_fitting_executed": False, 
                 "representation_image_replay": any(record["image_replay"] for record in records), "manifest": manifest}
+    for prefix, matrix in matrices.items():
+        evidence[prefix + "accuracy_matrix"] = matrix
+        evidence[prefix + "accuracies"] = averages[prefix]
     (destination / "tmcl_results.json").write_text(json.dumps(json_value(evidence), indent=2, allow_nan=False), encoding="utf-8")
     # Print the location only after the final results are available.
     if verbose:

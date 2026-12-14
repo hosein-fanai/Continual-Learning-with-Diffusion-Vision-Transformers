@@ -525,6 +525,25 @@ among all ten digits. The final continual accuracy is the unweighted mean of
 the first two pairs' accuracies from the second readout. The full row retains
 all five pair scores.
 
+For standalone TMCL, choose `experiment_phase` in `continually_learn`. Use a
+positive validation ratio, `validation_source: split` and `use_valset: true`.
+
+| Phase | Scores after each task | Primary `accuracies` and `accuracy_matrix` |
+|---|---|---|
+| `development` | Held-out validation only | Validation |
+| `legacy` (default) | Held-out validation and official test | Official test |
+| `final` | Official test only | Official test |
+
+In `legacy`, both splits use the same fitted linear head or kNN training bank.
+Only validation is limited by `max_val_samples`. With `return_details=True`,
+`validation_accuracies` and `validation_accuracy_matrix` contain the validation
+trajectory and matrix. Each entry in `readouts` has `validation_metrics` and
+official test `metrics`. These fields are also saved in `tmcl_results.json`.
+The direct API's `on_task_accuracy` callback reports the primary seen-task
+mean. Setting `min_task_average_accuracy` in `legacy` uses validation for
+both the callback and the cutoff. Use `development` when selecting settings
+to keep official test results out of that decision.
+
 For a frozen boundary, the actual evaluation APIs can be called as follows.
 `probe_train_raw_images` and `probe_train_class_ids` contain the declared
 full-vocabulary training bank; `evaluation_raw_images` and
